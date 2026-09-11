@@ -31,10 +31,23 @@ struct PS2Cmd {
 };
 
 extern QueueHandle_t ps2CmdQueue;
+extern volatile uint32_t ps2QueueDroppedCount;
 
-// Enqueue a PS/2 command from any core. Non-blocking; drops if queue full.
+// Enqueue a PS/2 command from any core. Non-blocking; drops if the queue is
+// full (e.g. while it's backed up) rather than blocking the caller. A drop
+// used to be silent, which could look like a "stuck" key or a mouse that
+// drifts out of sync with no indication why — log it (rate-limited so a
+// sustained backlog doesn't flood the log) and count it.
 inline void ps2Enqueue(const PS2Cmd& cmd) {
-    xQueueSend(ps2CmdQueue, &cmd, 0);
+    if (xQueueSend(ps2CmdQueue, &cmd, 0) != pdTRUE) {
+        ps2QueueDroppedCount = ps2QueueDroppedCount + 1;
+        static unsigned long lastDropLogMillis = 0;
+        unsigned long now = millis();
+        if (now - lastDropLogMillis > 500) {
+            lastDropLogMillis = now;
+            pmLogging.LogLn("[PS2] Command queue full, dropping command (total dropped: " + String(ps2QueueDroppedCount) + ")");
+        }
+    }
 }
 
 

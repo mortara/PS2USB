@@ -85,6 +85,72 @@ Coordinates are clamped to Â±127 before being forwarded over PS/2. The PS/2 prot
 
 ## Problems
 
+### USB enumeration diagnostic
+
+Two standalone environments isolate the ESP-IDF USB host driver from PS/2,
+WiFi and EspUsbHost. Upload through the board's UART/programming connection;
+these test firmwares do not provide OTA or the adapter functions.
+
+```sh
+pio run -e usb-probe -t upload
+pio device monitor -b 115200
+```
+
+Reset the board after opening the monitor. Connect one mouse or keyboard directly,
+without a hub, and preserve the device's normal 5 V supply. `[PROBE] ENUM` shows
+that the device descriptor reached the enumeration callback; `[PROBE] NEW_DEV`
+shows that enumeration completed. The periodic `alive` line reports the number
+of enumerated devices, not electrical attachment detection.
+
+For comparison, upload `usb-probe-no-filter` using the same procedure. It omits
+the enumeration callback to test the reported Arduino-ESP32 3.3.11 regression:
+https://github.com/espressif/arduino-esp32/issues/12778
+If only `usb-probe` detects the device, that reproduces the callback-dependent
+failure. It does not by itself explain an adapter failure, since the currently
+installed EspUsbHost 2.8.0 already registers an accepting callback.
+
+Restore the adapter afterwards with `pio run -e esp32s3 -t upload` via UART.
+
+If the callback-enabled test also finds no device, compare with
+`pio run -e usb-probe-3310 -t upload`. This uses the same diagnostic source,
+Arduino 3.3.10 and its matching ESP-IDF 5.5.4 libraries. Check the startup version
+line and look for `NEW_DEV` while keeping the device, wiring and power unchanged.
+`enumeration callback OFF` is expected with the 3.3.10 prebuilt configuration;
+`ENUM` is therefore absent even when detection works. Only the comparison
+environment overrides the framework packages; the adapter configuration remains
+on its existing version selection.
+
+To compare the full adapter against a working `usb-probe-3310`, upload
+`esp32s3-3310`. This uses the same Arduino/IDF packages and pins the two direct
+Git dependencies to the revisions installed when the comparison was prepared.
+Keep wiring and USB power unchanged, and record the USB startup messages.
+
 Currently my main problem is the USB Host implementation on the ESP32:
  - It seems to have problems with USB hubs
 
+
+### Mouse response curve
+
+The Mouse Settings web panel includes a five-point graph. Drag points vertically
+or edit the numeric gains (0.25–3.0). The speed knots are 0, 100, 300, 1000 and
+3000 USB counts/second, shown with compressed spacing. Gain is linearly
+interpolated between knots and multiplied by the existing Speed % setting.
+The last gain applies above 3000 counts/second.
+
+The curve is disabled by default, including when loading older settings files.
+Linear sets all gains to 1. Fine control boosts slow movement and reduces fast
+movement. Test applies the editor in RAM without flash writes. Save activates
+and persists it with the mouse settings. Reset editor restores the page-load
+values; press Test to apply those values again. Saving the general mouse
+calibration also persists the currently active curve.
+
+Velocity uses the combined X/Y magnitude and elapsed time between movement
+reports, smoothed with a 20 ms time constant. After 100 ms without movement the
+estimator restarts; its first report uses a 10 ms interval. Both axes receive
+the same gain, fractional counts are retained, and large vectors are limited
+proportionally. Wheel movement does not enter the curve. Counts/second depend
+on the physical mouse DPI, so tune for the connected mouse. This cannot remove
+acceleration in the downstream RISC OS driver or transport stalls.
+
+Compile-time curve interpolation checks:
+`xtensa-esp32s3-elf-g++ -std=c++17 -fsyntax-only test/mouse_curve.cpp`

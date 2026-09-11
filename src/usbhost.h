@@ -4,6 +4,7 @@
 #define USBHOST_H
 
 #include "EspUsbHost.h"
+#include "mousecurve.h"
 #include <PS2Keyboard.hpp>
 
 esp32_ps2dev::scancodes::Key USBKeyCodeToPS2ScanCode(uint8_t keycode);
@@ -11,12 +12,35 @@ esp32_ps2dev::scancodes::Key USBKeyCodeToPS2ScanCode(uint8_t keycode);
 class MyEspUsbHostClass {
 public:
     EspUsbHost usb;
+    MouseCurve GetMouseCurve();
+    void SetMouseCurve(const MouseCurve &curve);
+private:
+    portMUX_TYPE curveMutex = portMUX_INITIALIZER_UNLOCKED;
+    MouseCurve mouseCurve;
+public:
 
     // Cached device info — populated in onDeviceConnected callback
     uint16_t cachedVid = 0;
     uint16_t cachedPid = 0;
     char cachedManufacturer[64] = {};
     char cachedProduct[64] = {};
+
+    // Button/modifier change-detection state, tracked across HID reports.
+    // Reset on device connect/disconnect so a device swap can't leave stale
+    // state that suppresses a genuine first press or fires a spurious release.
+    uint8_t lastRawModifiers = 0;
+    uint8_t prevReportIdButtons = 0;
+    uint8_t prevButtons = 0;
+
+    // Last seen boot-protocol 6-key array, diffed directly from the raw HID
+    // report in onHIDInput(). EspUsbHost's own onKeyboard() silently drops the
+    // *entire* report (regular keys included) whenever any byte in the 6-key
+    // array is >=0xE0 — which happens on keyboards that echo a held
+    // modifier's own keycode into that array alongside a real key (confirmed
+    // on hardware: keys typed while holding Shift never reached onKeyboard).
+    // We do our own diffing here instead so a rejected report can't eat
+    // unrelated keys. See usbhost.cpp onHIDInput().
+    uint8_t lastKeyboardKeys[6] = {};
 
     struct KeyActivity {
         volatile unsigned long time = 0;
@@ -109,15 +133,7 @@ public:
         uint8_t  wheelBitSize = 8;
     } mouseLayout;
 
-    // Watchdog state: forces a fresh usb.end()/usb.begin() cycle if no
-    // device has enumerated within a timeout after boot. Some USB devices
-    // that are already plugged in at power-on aren't detected by the
-    // ESP32-S3 USB-OTG peripheral on the first enumeration attempt.
-    unsigned long usbWatchdogDeadline = 0;
-    uint8_t       usbWatchdogRetries = 0;
-
     void init();
-    void CheckUsbConnectionWatchdog();
     void DisplayInfo();
     void LoadMouseSettings();
     bool SaveMouseSettings();

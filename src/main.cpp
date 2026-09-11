@@ -2,6 +2,7 @@
 #include "webserver.hpp"
 
 QueueHandle_t ps2CmdQueue;
+volatile uint32_t ps2QueueDroppedCount = 0;
 
 void mqtt_callback(char* topic, byte* payload, unsigned int length) {
     
@@ -143,6 +144,7 @@ void Task1code( void * parameter) {
     // registered first and win against the "/" prefix match in ESPAsyncWebServer.
     pmCommonLib.WebServer.RegisterOn("/reboot", handleReboot, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/keyboard", handleKeyboardEvent, HTTP_POST);
+    pmCommonLib.WebServer.RegisterOn("/ps2/mouse/curve", handleMouseCurve, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/settings", handleMouseSettings, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/timing", handleMouseTiming, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse", handleMouseEvent, HTTP_POST);
@@ -185,7 +187,6 @@ void Task2code( void * parameter) {
 
     PS2Cmd cmd;
     for(;;) {
-        MyEspUsbHost.CheckUsbConnectionWatchdog();
         // Block up to 10 ms waiting for the next command, then loop.
         while (xQueueReceive(ps2CmdQueue, &cmd, pdMS_TO_TICKS(10)) == pdTRUE) {
             switch (cmd.type) {
@@ -302,7 +303,12 @@ void DebugKeys()
           MyEspUsbHost.DisplayInfo();
           break;
       case 'I':
-          pmLogging.LogLn(WiFi.localIP().toString());
+          pmCommonLib.WiFiManager.DisplayInfo();
+          break;
+      case 'R':
+          pmLogging.LogLn("Resetting WiFi and starting captive portal ...");
+          pmCommonLib.WiFiManager.Disconnect();
+          pmCommonLib.WiFiManager.StartCaptivePortal();
           break;
       case 'w':
           PS2Devices.MoveMouse(0, 10, 0);

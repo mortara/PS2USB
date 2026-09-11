@@ -9,7 +9,9 @@ class PS2DevicesClass
     private:
         esp32_ps2dev::PS2Mouse *_mouse = nullptr;
         esp32_ps2dev::PS2Keyboard *_keyboard = nullptr;
-       
+
+        static void TypeTaskFn(void *pvParameters);
+
     public:
         bool CablesSwapped = false;
 
@@ -24,11 +26,14 @@ class PS2DevicesClass
         void Type(const char *text);
         void Type(char ch);
         uint8_t GetMouseSampleRate();
+        esp32_ps2dev::PS2TimingStats GetMouseTimingStats();
+        esp32_ps2dev::PS2TimingStats GetKeyboardTimingStats();
         uint16_t GetMouseReportIntervalMs();
         uint8_t GetMouseResolutionCode();
         uint8_t GetMouseScaleCode();
         uint8_t GetMouseModeCode();
         bool IsMouseDataReportingEnabled();
+        uint8_t GetMouseDeviceId();
         uint16_t GetMouseClockHalfPeriodMicros();
         uint16_t GetMouseByteIntervalMicros();
         uint16_t GetMouseClickPressMillis();

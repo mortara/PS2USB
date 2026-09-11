@@ -1,4 +1,6 @@
 #include "PS2Mouse.hpp"
+#include "MouseScaling.hpp"
+#include "MouseDeviceId.hpp"
 
 namespace esp32_ps2dev {
 
@@ -66,6 +68,7 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
       delayMicroseconds(_config_byte_interval_micros);
       _has_wheel = false;
       _has_4th_and_5th_buttons = false;
+      _last_sample_rate[0] = _last_sample_rate[1] = _last_sample_rate[2] = 0;
       _sample_rate = 100;
       _resolution = ResolutionCode::RES_4;
       _scale = Scale::ONE_ONE;
@@ -134,25 +137,17 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
     case Command::GET_DEVICE_ID:  // get device id
       PS2DEV_LOGD("PS2Mouse::reply_to_host: Get device id command received");
       ack();
-      if (_last_sample_rate[0] == 200 && _last_sample_rate[1] == 100 && _last_sample_rate[2] == 80) {
-        write(0x03);  // Intellimouse with wheel
+      // A later ID query (after the host sets its normal sample rate) must
+      // retain the negotiated packet format instead of reverting to 3 bytes.
+      {
+        const uint8_t current = _has_4th_and_5th_buttons ? 4 : (_has_wheel ? 3 : 0);
+        const uint8_t id = mouse_device_id(current, _last_sample_rate[0],
+                                           _last_sample_rate[1], _last_sample_rate[2]);
+        _has_wheel = id != 0;
+        _has_4th_and_5th_buttons = id == 4;
+        write(id);
         delayMicroseconds(_config_byte_interval_micros);
-        PS2DEV_LOGD("PS2Mouse::reply_to_host: Act as Intellimouse with wheel.");
-        _has_wheel = true;
-        _save_internal_state_to_nvs();
-      } else if (_last_sample_rate[0] == 200 && _last_sample_rate[1] == 200 && _last_sample_rate[2] == 80 && _has_wheel == true) {
-        write(0x04);  // Intellimouse with 4th and 5th buttons
-        delayMicroseconds(_config_byte_interval_micros);
-        PS2DEV_LOGD("PS2Mouse::reply_to_host: Act as Intellimouse with 4th and 5th buttons.");
-        _has_4th_and_5th_buttons = true;
-        _save_internal_state_to_nvs();
-      } else {
-        write(0x00);  // Standard PS/2 mouse
-        delayMicroseconds(_config_byte_interval_micros);
-        PS2DEV_LOGD("PS2Mouse::reply_to_host: Act as standard PS/2 mouse.");
-        _has_wheel = false;
-        _has_4th_and_5th_buttons = false;
-        _save_internal_state_to_nvs();
+        if (id != current) _save_internal_state_to_nvs();
       }
       reset_counter();
       break;
@@ -358,51 +353,17 @@ PS2Packet PS2Mouse::make_packet(int16_t x, int16_t y, int8_t wheel, bool left, b
   //         4                6
   //         5                9
   //         N > 5            2 * N
+  int32_t scaled_x = x;
+  int32_t scaled_y = y;
   if (_scale == Scale::TWO_ONE) {
-    int16_t* p[2] = {&x, &y};
-    for (size_t i = 0; i < 2; i++) {
-      boolean positive = *p[i] >= 0;
-      uint16_t abs_value = positive ? *p[i] : -*p[i];
-      switch (abs_value) {
-        case 1:
-          abs_value = 1;
-          break;
-        case 2:
-          abs_value = 1;
-          break;
-        case 3:
-          abs_value = 3;
-          break;
-        case 4:
-          abs_value = 6;
-          break;
-        case 5:
-          abs_value = 9;
-          break;
-        default:
-          abs_value *= 2;
-          break;
-      }
-      if (!positive) *p[i] = -abs_value;
-    }
+    scaled_x = scale_mouse_2_1(x);
+    scaled_y = scale_mouse_2_1(y);
   }
-  // set overflow flags if necessary
-  auto x_overflow = 0;
-  auto y_overflow = 0;
-  if (x > 255) {
-    x_overflow = 1;
-    x = 255;
-  } else if (x < -255) {
-    x_overflow = 1;
-    x = -255;
-  }
-  if (y > 255) {
-    y_overflow = 1;
-    y = 255;
-  } else if (y < -255) {
-    y_overflow = 1;
-    y = -255;
-  }
+  // Clamp only after scaling, while the values are still wide enough.
+  const bool x_overflow = scaled_x > 255 || scaled_x < -255;
+  const bool y_overflow = scaled_y > 255 || scaled_y < -255;
+  x = scaled_x > 255 ? 255 : (scaled_x < -255 ? -255 : scaled_x);
+  y = scaled_y > 255 ? 255 : (scaled_y < -255 ? -255 : scaled_y);
   if (wheel > 7) {
     wheel = 7;
   } else if (wheel < -8) {

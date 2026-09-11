@@ -2,8 +2,7 @@
 #include "ps2devices.h"
 #include "pmCommonLib.hpp"
 
-static int32_t mouseScaledXCarry = 0;
-static int32_t mouseScaledYCarry = 0;
+static MouseCurveMotion curveMotion;
 static const uint16_t DEFAULT_MOUSE_SPEED_PERCENT = 75;
 static const uint16_t MIN_MOUSE_SPEED_PERCENT = 25;
 static const uint16_t MAX_MOUSE_SPEED_PERCENT = 200;
@@ -264,6 +263,8 @@ static void storeMouseRawReport(const uint8_t *rawData,
 }
 
 static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) {
+    // Keep USB callbacks free of synchronous flash/serial logging. The RAM
+    // event records below provide the web UI diagnostics without stalling input.
     buttons &= 0x07;
     previousButtons &= 0x07;
     if (buttons == previousButtons) return;
@@ -271,11 +272,9 @@ static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) 
     uint8_t changed = buttons ^ previousButtons;
     if (changed & 0x01) {
         if (buttons & 0x01) {
-            pmLogging.LogLn("Mouse LEFT pressed");
             MyEspUsbHost.RecordMouseButtonEvent("Left", "pressed");
             PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::LEFT);
         } else {
-            pmLogging.LogLn("Mouse LEFT released");
             MyEspUsbHost.RecordMouseButtonEvent("Left", "released");
             MyEspUsbHost.RecordMouseClick(0);
             PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::LEFT);
@@ -283,11 +282,9 @@ static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) 
     }
     if (changed & 0x02) {
         if (buttons & 0x02) {
-            pmLogging.LogLn("Mouse RIGHT pressed");
             MyEspUsbHost.RecordMouseButtonEvent("Right", "pressed");
             PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::RIGHT);
         } else {
-            pmLogging.LogLn("Mouse RIGHT released");
             MyEspUsbHost.RecordMouseButtonEvent("Right", "released");
             MyEspUsbHost.RecordMouseClick(1);
             PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::RIGHT);
@@ -295,11 +292,9 @@ static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) 
     }
     if (changed & 0x04) {
         if (buttons & 0x04) {
-            pmLogging.LogLn("Mouse MIDDLE pressed");
             MyEspUsbHost.RecordMouseButtonEvent("Middle", "pressed");
             PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::MIDDLE);
         } else {
-            pmLogging.LogLn("Mouse MIDDLE released");
             MyEspUsbHost.RecordMouseButtonEvent("Middle", "released");
             MyEspUsbHost.RecordMouseClick(2);
             PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::MIDDLE);
@@ -311,35 +306,22 @@ static void handleDecodedMouseMove(int16_t x, int16_t y, int8_t wheel) {
     if (x == 0 && y == 0 && wheel == 0) return;
     if (millis() < MyEspUsbHost.ignoreMouseMoveUntil) return;
 
-    uint16_t speedPercent = MyEspUsbHost.GetMouseSpeedPercent();
-    mouseScaledXCarry += (int32_t)x * speedPercent;
-    mouseScaledYCarry += (int32_t)y * speedPercent;
-    int16_t scaledX = (int16_t)(mouseScaledXCarry / 100);
-    int16_t scaledY = (int16_t)(mouseScaledYCarry / 100);
-    mouseScaledXCarry -= (int32_t)scaledX * 100;
-    mouseScaledYCarry -= (int32_t)scaledY * 100;
-
-    // Clamp to ±127 before handing to the PS/2 library.
-    // The PS/2 protocol sets overflow bits when |value| > 255, and many
-    // retro PS/2 host drivers react to overflow with wild cursor jumps or
-    // a mouse reset. ±127 also matches what the old boot-protocol int8_t
-    // gave us, and survives the PS/2 host's optional 2:1 scale mode
-    // (127 × 2 = 254, safely below the 255 overflow threshold).
-    auto clamp7 = [](int16_t v) -> int16_t {
-        return v > 127 ? 127 : (v < -127 ? -127 : v);
-    };
-    int16_t ps2X = clamp7(scaledX);
-    int16_t ps2Y = clamp7((int16_t)-scaledY);
-
-    // TEMP DIAGNOSTIC: comparing raw USB deltas to scaled/ps2 deltas to check
-    // whether the mouse itself reports asymmetric X/Y resolution. Remove after diagnosis.
-    static uint32_t lastAxisLog = 0;
-    if (millis() - lastAxisLog > 200) {
-        lastAxisLog = millis();
-        pmLogging.LogLn("[AXIS] rawX=" + String(x) + " rawY=" + String(y) +
-                        " scaledX=" + String(scaledX) + " scaledY=" + String(scaledY) +
-                        " ps2X=" + String(ps2X) + " ps2Y=" + String(ps2Y));
+    const auto curve = MyEspUsbHost.GetMouseCurve();
+    int32_t scaledX = 0, scaledY = 0;
+    if (x != 0 || y != 0) {
+        curveMotion.transform(x, y, micros(), MyEspUsbHost.GetMouseSpeedPercent() / 100.0f,
+                              curve, scaledX, scaledY);
     }
+
+    // Limit the whole vector, not each axis independently: large gains must
+    // not bend diagonals. Fractional motion below the limit is retained above.
+    const int32_t largest = max(abs(scaledX), abs(scaledY));
+    if (largest > 127) {
+        scaledX = int32_t(int64_t(scaledX) * 127 / largest);
+        scaledY = int32_t(int64_t(scaledY) * 127 / largest);
+    }
+    int16_t ps2X = scaledX;
+    int16_t ps2Y = -scaledY;
 
     if (ps2X != 0 || ps2Y != 0 || wheel != 0) {
         PS2Devices.MoveMouse(ps2X, ps2Y, wheel);
@@ -355,7 +337,7 @@ static void handleDecodedMouseMove(int16_t x, int16_t y, int8_t wheel) {
     MyEspUsbHost.lastMouseMove.totalPs2X += ps2X;
     MyEspUsbHost.lastMouseMove.totalPs2Y += ps2Y;
     MyEspUsbHost.lastMouseMove.totalWheel += wheel;
-    MyEspUsbHost.lastMouseMove.totalMoves++;
+    MyEspUsbHost.lastMouseMove.totalMoves = MyEspUsbHost.lastMouseMove.totalMoves + 1;
 }
 
 // Walk a raw HID report descriptor and extract the mouse report layout.
@@ -520,7 +502,7 @@ void MyEspUsbHostClass::RecordMouseClick(uint8_t buttonIndex)
     unsigned long previousClickTime = lastMouseButton.lastClickTime;
     uint8_t previousButton = lastMouseButton.lastClickButton;
 
-    lastMouseButton.totalClicks++;
+    lastMouseButton.totalClicks = lastMouseButton.totalClicks + 1;
     lastMouseButton.lastClickTime = now;
     lastMouseButton.lastClickButton = buttonIndex;
     lastMouseButton.lastClickIntervalMs = (previousClickTime != 0 && previousButton == buttonIndex)
@@ -542,7 +524,7 @@ void MyEspUsbHostClass::RecordMouseDoubleClick(uint8_t buttonIndex, unsigned lon
     lastMouseButton.lastClickTime = now;
     lastMouseButton.lastClickButton = buttonIndex;
     lastMouseButton.lastClickIntervalMs = intervalMs;
-    lastMouseButton.totalDoubleClicks++;
+    lastMouseButton.totalDoubleClicks = lastMouseButton.totalDoubleClicks + 1;
     snprintf(lastMouseButton.doubleClickDescription,
              sizeof(lastMouseButton.doubleClickDescription),
              "%s double-click", mouseButtonName(buttonIndex));
@@ -552,6 +534,13 @@ void MyEspUsbHostClass::LoadMouseSettings()
 {
     JsonDocument doc = pmCommonLib.ConfigHandler.LoadConfigFile(MOUSE_SETTINGS_CONFIG_FILE);
 
+    MouseCurve loadedCurve;
+    loadedCurve.enabled = doc["curveEnabled"] | false;
+    for (int i = 0; i < 5; ++i) {
+        float value = doc["curveGain"][i] | 1.0f;
+        loadedCurve.gain[i] = isfinite(value) && value >= 0.25f && value <= 3.0f ? value : 1.0f;
+    }
+    SetMouseCurve(loadedCurve);
     mouseSpeedPercent = (uint16_t)(doc["speedPercent"] | DEFAULT_MOUSE_SPEED_PERCENT);
     mouseClockHalfMicros = (uint16_t)(doc["clockHalfMicros"] | PS2Devices.GetMouseClockHalfPeriodMicros());
     mouseByteIntervalMicros = (uint16_t)(doc["byteIntervalMicros"] | PS2Devices.GetMouseByteIntervalMicros());
@@ -561,8 +550,6 @@ void MyEspUsbHostClass::LoadMouseSettings()
     if (mouseClockHalfMicros < 30 || mouseClockHalfMicros > 80) mouseClockHalfMicros = PS2Devices.GetMouseClockHalfPeriodMicros();
     if (mouseByteIntervalMicros < 50 || mouseByteIntervalMicros > 2000) mouseByteIntervalMicros = PS2Devices.GetMouseByteIntervalMicros();
 
-    mouseScaledXCarry = 0;
-    mouseScaledYCarry = 0;
     PS2Devices.SetMouseTiming(mouseClockHalfMicros, mouseByteIntervalMicros);
     pmLogging.LogLn("[USB] Mouse settings loaded: speed=" + String(mouseSpeedPercent) +
                     "% clockHalf=" + String(mouseClockHalfMicros) +
@@ -572,6 +559,9 @@ void MyEspUsbHostClass::LoadMouseSettings()
 bool MyEspUsbHostClass::SaveMouseSettings()
 {
     JsonDocument data;
+    const auto curve = GetMouseCurve();
+    data["curveEnabled"] = curve.enabled;
+    for (int i = 0; i < 5; ++i) data["curveGain"][i] = curve.gain[i];
     data["speedPercent"] = mouseSpeedPercent;
     data["clockHalfMicros"] = mouseClockHalfMicros;
     data["byteIntervalMicros"] = mouseByteIntervalMicros;
@@ -592,8 +582,6 @@ void MyEspUsbHostClass::SetMouseSpeedPercent(uint16_t speedPercent)
     if (speedPercent < MIN_MOUSE_SPEED_PERCENT) speedPercent = MIN_MOUSE_SPEED_PERCENT;
     if (speedPercent > MAX_MOUSE_SPEED_PERCENT) speedPercent = MAX_MOUSE_SPEED_PERCENT;
     mouseSpeedPercent = speedPercent;
-    mouseScaledXCarry = 0;
-    mouseScaledYCarry = 0;
 }
 
 uint16_t MyEspUsbHostClass::GetMouseSpeedPercent()
@@ -621,12 +609,20 @@ void MyEspUsbHostClass::init()
         MyEspUsbHost.cachedVid = info.vid;
         MyEspUsbHost.cachedPid = info.pid;
         MyEspUsbHost.ignoreMouseMoveUntil = millis() + 3000;
-        MyEspUsbHost.usbWatchdogDeadline = 0;
-        MyEspUsbHost.usbWatchdogRetries = 0;
         strncpy(MyEspUsbHost.cachedManufacturer, info.manufacturer, sizeof(MyEspUsbHost.cachedManufacturer) - 1);
         MyEspUsbHost.cachedManufacturer[sizeof(MyEspUsbHost.cachedManufacturer) - 1] = '\0';
         strncpy(MyEspUsbHost.cachedProduct, info.product, sizeof(MyEspUsbHost.cachedProduct) - 1);
         MyEspUsbHost.cachedProduct[sizeof(MyEspUsbHost.cachedProduct) - 1] = '\0';
+
+        // A newly connected device (e.g. after a mouse swap) starts with no
+        // buttons pressed and no modifiers held — clear the change-detection
+        // state left over from whatever was plugged in before, so a stale
+        // "button already down" doesn't suppress its first real press.
+        MyEspUsbHost.lastRawModifiers = 0;
+        MyEspUsbHost.prevReportIdButtons = 0;
+        MyEspUsbHost.prevButtons = 0;
+        memset((void*)MyEspUsbHost.lastKeyboardKeys, 0, sizeof(MyEspUsbHost.lastKeyboardKeys));
+        curveMotion = {};
     });
 
     usb.onDeviceDisconnected([](const EspUsbHostDeviceInfo& info) {
@@ -664,6 +660,11 @@ void MyEspUsbHostClass::init()
         MyEspUsbHost.hidDesc.length = 0;
         MyEspUsbHost.mouseLayout = {};
         MyEspUsbHost.ignoreMouseMoveUntil = 0;
+        MyEspUsbHost.lastRawModifiers = 0;
+        MyEspUsbHost.prevReportIdButtons = 0;
+        MyEspUsbHost.prevButtons = 0;
+        memset((void*)MyEspUsbHost.lastKeyboardKeys, 0, sizeof(MyEspUsbHost.lastKeyboardKeys));
+        curveMotion = {};
     });
 
     usb.onHIDReportDescriptor([](const EspUsbHostHIDReportDescriptor& desc) {
@@ -695,26 +696,35 @@ void MyEspUsbHostClass::init()
             MyEspUsbHost.hidDesc.protocol = input.protocol;
         }
 
-        // Boot-protocol keyboard reports: byte 0 is the modifier bitmask.
-        // Some composite devices instead prefix every report with a report-ID
-        // byte (0x01 for keyboard reports in this library), which shifts the
-        // modifier byte to index 1 — handleKeyboard() already strips that
-        // prefix before building events, so we must too.
-        // Separately, the library's onKeyboard callback only fires an event
-        // when one of the 6 regular keycode slots changes, so pressing or
-        // releasing a modifier key on its own (no other key held) produces no
-        // event there at all — that's why Shift/Ctrl/Alt "do nothing" when
-        // pressed alone. Track the raw modifier byte here instead, since this
-        // fires on every report regardless.
+        // Boot-protocol keyboard reports: byte 0 is the modifier bitmask,
+        // bytes 2-7 are up to 6 regular keycodes (composite devices that
+        // prefix every report with a report-ID byte shift both by one).
+        //
+        // We diff both directly from the raw report here instead of relying
+        // on EspUsbHost's own onKeyboard() callback (no longer registered),
+        // for two reasons confirmed on real hardware:
+        //  1. onKeyboard() only fires when one of the 6 keycode slots
+        //     changes, so pressing/releasing a modifier alone produces no
+        //     event there at all — Shift/Ctrl/Alt would "do nothing" pressed
+        //     on their own.
+        //  2. Worse, EspUsbHost's handleKeyboard() silently drops the
+        //     *entire* report (regular keys included) whenever any of those
+        //     6 bytes is >=0xE0 (see espUsbHostIsBootKeyboardReportValid() in
+        //     EspUsbHostHid.cpp). Some keyboards echo a held modifier's own
+        //     keycode (e.g. 0xE1 for Left Shift) into that array *in addition
+        //     to* the bitmask — which trips that check and silently eats any
+        //     regular key pressed at the same time. That's why keys typed
+        //     while holding Shift never registered at all.
         bool isReportIdKeyboard = input.data && input.length >= 9 &&
                                   input.data[0] == 0x01 /* ESP_USB_HOST_HID_REPORT_ID_KEYBOARD */;
         bool isBootKeyboard = input.protocol == 1 && !isReportIdKeyboard &&
-                              input.data && input.length >= 1;
+                              input.data && input.length >= 8;
         if (isReportIdKeyboard || isBootKeyboard) {
-            static uint8_t lastRawModifiers = 0;
             uint8_t mod = isReportIdKeyboard ? input.data[1] : input.data[0];
-            if (mod != lastRawModifiers) {
-                uint8_t changed = mod ^ lastRawModifiers;
+            const uint8_t *keys = isReportIdKeyboard ? (input.data + 3) : (input.data + 2);
+
+            if (mod != MyEspUsbHost.lastRawModifiers) {
+                uint8_t changed = mod ^ MyEspUsbHost.lastRawModifiers;
                 auto chk = [&](uint8_t bit, esp32_ps2dev::scancodes::Key key) {
                     if (!(changed & bit)) return;
                     if (mod & bit) PS2Devices.KeyDown(key);
@@ -726,14 +736,54 @@ void MyEspUsbHostClass::init()
                 chk(0x10, esp32_ps2dev::scancodes::Key::K_RCTRL);
                 chk(0x20, esp32_ps2dev::scancodes::Key::K_RSHIFT);
                 chk(0x40, esp32_ps2dev::scancodes::Key::K_RALT);
-                lastRawModifiers = mod;
+                MyEspUsbHost.lastRawModifiers = mod;
             }
+
+            // Released: keys we had last report that aren't in this one.
+            // Skip >=0xE0 slots — those are a modifier's own keycode echoed
+            // into the array (handled above via the bitmask instead), not a
+            // regular key.
+            for (uint8_t oldKey : MyEspUsbHost.lastKeyboardKeys) {
+                if (oldKey == 0 || oldKey >= 0xE0) continue;
+                bool stillDown = false;
+                for (uint8_t i = 0; i < 6; i++) {
+                    if (keys[i] == oldKey) { stillDown = true; break; }
+                }
+                if (!stillDown) {
+                    // Not logged: pmLogging.LogLn() synchronously writes to a
+                    // LittleFS log file on every call regardless of its
+                    // towebserial/toserial flags (see pmCommonLib's
+                    // pmLoggingClass::Log()), and flash writes are slow and
+                    // highly variable — up to several hundred ms, confirmed
+                    // on hardware. Logging every keystroke here was the
+                    // actual cause of the severe, erratic typing lag this
+                    // session spent a long time chasing as a USB/PS2 protocol
+                    // or scheduling problem. Use MyEspUsbHost.lastKey for
+                    // lightweight visibility instead of logging per key.
+                    PS2Devices.KeyUp(USBKeyCodeToPS2ScanCode(oldKey));
+                }
+            }
+            // Pressed: keys in this report that weren't there last time.
+            for (uint8_t i = 0; i < 6; i++) {
+                uint8_t newKey = keys[i];
+                if (newKey == 0 || newKey >= 0xE0) continue;
+                bool wasDown = false;
+                for (uint8_t oldKey : MyEspUsbHost.lastKeyboardKeys) {
+                    if (oldKey == newKey) { wasDown = true; break; }
+                }
+                if (!wasDown) {
+                    PS2Devices.KeyDown(USBKeyCodeToPS2ScanCode(newKey));
+                    MyEspUsbHost.lastKey.time = millis();
+                    MyEspUsbHost.lastKey.keycode = newKey;
+                    MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
+                }
+            }
+            memcpy((void*)MyEspUsbHost.lastKeyboardKeys, keys, 6);
         }
 
         if (looksLikeReportIdMousePacket((const uint8_t *)input.data,
                                          (uint16_t)input.length,
                                          input.data ? input.data[0] : 0)) {
-            static uint8_t prevReportIdButtons = 0;
             uint8_t buttons = 0;
             int16_t x = 0;
             int16_t y = 0;
@@ -758,40 +808,19 @@ void MyEspUsbHostClass::init()
                                 buttons);
 
             handleDecodedMouseMove(x, y, wheel);
-            handleDecodedMouseButtons(prevReportIdButtons, buttons);
-            prevReportIdButtons = buttons;
+            handleDecodedMouseButtons(MyEspUsbHost.prevReportIdButtons, buttons);
+            MyEspUsbHost.prevReportIdButtons = buttons;
         }
     });
 
-    usb.onKeyboard([](const EspUsbHostKeyboardEvent& evt) {
-        // Modifier keys (Shift/Ctrl/Alt) are normally tracked from the raw
-        // modifier bitmask in onHIDInput above. But some devices report a
-        // modifier key (e.g. Left Shift) via the regular 6-key array instead
-        // of, or in addition to, the bitmask — that shows up here as a
-        // regular keycode event with evt.keycode in the 0xE0-0xE7 range.
-        // Forward those too via USBKeyCodeToPS2ScanCode (which maps them to
-        // the same PS/2 modifier keys) so devices that only do this still work.
-        // Resulting duplicate KeyDown/KeyUp calls when a device does both are
-        // harmless — they're idempotent from the PS/2 host's perspective.
-        if (evt.keycode == 0) return;
-
-        if (evt.pressed) {
-            pmLogging.LogLn("Key down: " + String(evt.keycode));
-            PS2Devices.KeyDown(USBKeyCodeToPS2ScanCode(evt.keycode));
-            MyEspUsbHost.lastKey.time = millis();
-            MyEspUsbHost.lastKey.keycode = evt.keycode;
-            MyEspUsbHost.lastKey.totalPresses++;
-        }
-        if (evt.released) {
-            PS2Devices.KeyUp(USBKeyCodeToPS2ScanCode(evt.keycode));
-        }
-    });
+    // Regular key press/release is now handled entirely in onHIDInput()
+    // above via our own raw 6-key diffing — see the comment there for why
+    // EspUsbHost's own onKeyboard() isn't used (it silently drops reports
+    // that should still deliver a regular key).
 
     usb.onMouse([](const EspUsbHostMouseEvent& evt) {
         // Extract mouse axes and buttons using the layout parsed from the HID report descriptor.
         // Falls back to the library-provided values if no layout was parsed.
-        static uint8_t prevButtons = 0;
-
         int16_t x     = evt.x;
         int16_t y     = evt.y;
         int8_t  wheel = (int8_t)constrain(evt.wheel, -128, 127);
@@ -827,9 +856,6 @@ void MyEspUsbHostClass::init()
         } else if (hasReportIdPacketButtons) {
             buttons = reportIdPacketButtons;
         }
-        if (hasReportIdPacketButtons) {
-            buttons = reportIdPacketButtons;
-        }
 
         // Mask to the 3 buttons PS/2 actually models before change detection.
         // Extra buttons (bits 3+) from high-button mice must not create spurious
@@ -848,8 +874,8 @@ void MyEspUsbHostClass::init()
                                 buttons);
         }
 
-        uint8_t previousButtons = prevButtons;
-        prevButtons = buttons;
+        uint8_t previousButtons = MyEspUsbHost.prevButtons;
+        MyEspUsbHost.prevButtons = buttons;
 
         bool moved       = (x != 0 || y != 0 || wheel != 0);
         bool btnsChanged = (buttons != previousButtons);
@@ -863,46 +889,18 @@ void MyEspUsbHostClass::init()
         }
     });
 
-    // Start the USB host — it manages its own internal task on Core 1
+    // Start the USB host. Previously pinned to core 1 (alongside the PS2dev
+    // bit-bang tasks at priority 10 and Task2code at priority 5) — that's
+    // exactly the setup the library's own docs warn against; its documented
+    // default is tskNO_AFFINITY, letting the scheduler place the task away
+    // from contention instead. Trying that here since hardware (5V/D+/D-)
+    // has been confirmed fine but nothing is enumerating even on hot-plug.
     EspUsbHostConfig config;
-    config.taskCore = 1;
-    usb.begin(config);
-
-    usbWatchdogRetries = 0;
-    usbWatchdogDeadline = millis() + 4000;
-}
-
-// Some USB devices that are already plugged in at power-on aren't detected
-// by the ESP32-S3 USB-OTG peripheral on its first enumeration attempt, which
-// otherwise requires a manual power-cycle (sometimes several) to fix. Detect
-// that no device has shown up within a timeout and force a fresh
-// end()/begin() cycle, which redoes the bus reset and usually finds it.
-static const uint8_t  USB_WATCHDOG_MAX_RETRIES = 5;
-static const uint16_t USB_WATCHDOG_RETRY_MS    = 4000;
-
-void MyEspUsbHostClass::CheckUsbConnectionWatchdog()
-{
-    if (usbWatchdogDeadline == 0) return;
-    if (cachedVid != 0) {
-        usbWatchdogDeadline = 0;
-        return;
-    }
-    if (millis() < usbWatchdogDeadline) return;
-
-    if (usbWatchdogRetries >= USB_WATCHDOG_MAX_RETRIES) {
-        pmLogging.LogLn("[USB] No device detected after " + String(USB_WATCHDOG_MAX_RETRIES) + " restarts, giving up.");
-        usbWatchdogDeadline = 0;
-        return;
-    }
-
-    usbWatchdogRetries++;
-    pmLogging.LogLn("[USB] No device detected, restarting USB host (attempt " + String(usbWatchdogRetries) + ")");
-    usb.end();
-    delay(200);
-    EspUsbHostConfig config;
-    config.taskCore = 1;
-    usb.begin(config);
-    usbWatchdogDeadline = millis() + USB_WATCHDOG_RETRY_MS;
+    config.taskCore = tskNO_AFFINITY;
+    bool started = usb.begin(config);
+    pmLogging.LogLn(started
+        ? "[USB] Host started (ready)"
+        : "[USB] Host FAILED to start/become ready, lastError=" + String(usb.lastErrorName()));
 }
 
 void MyEspUsbHostClass::DisplayInfo()
@@ -930,3 +928,15 @@ void MyEspUsbHostClass::DisplayInfo()
 }
 
 MyEspUsbHostClass MyEspUsbHost;
+
+MouseCurve MyEspUsbHostClass::GetMouseCurve() {
+    taskENTER_CRITICAL(&curveMutex);
+    MouseCurve result = mouseCurve;
+    taskEXIT_CRITICAL(&curveMutex);
+    return result;
+}
+void MyEspUsbHostClass::SetMouseCurve(const MouseCurve &curve) {
+    taskENTER_CRITICAL(&curveMutex);
+    mouseCurve = curve;
+    taskEXIT_CRITICAL(&curveMutex);
+}

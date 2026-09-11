@@ -25,8 +25,17 @@ const BaseType_t DEFAULT_TASK_CORE = APP_CPU_NUM;
 
 class PS2Packet {
  public:
+  uint64_t queued_at_us = 0;
   uint8_t len;
   uint8_t data[16];
+};
+
+struct PS2TimingStats {
+  uint32_t dropped = 0;
+  uint32_t sent = 0;
+  uint64_t max_queue_us = 0;
+  uint64_t max_total_us = 0;
+  UBaseType_t pending = 0;
 };
 
 class PS2dev {
@@ -52,8 +61,13 @@ class PS2dev {
   void set_byte_interval_micros(uint32_t byte_interval_micros);
   uint32_t get_clk_half_period_micros();
   uint32_t get_byte_interval_micros();
+  int get_clk_pin();
+  PS2TimingStats get_timing_stats();
 
  protected:
+  friend void _taskfn_send_packet(void* arg);
+  portMUX_TYPE _mutex_stats = portMUX_INITIALIZER_UNLOCKED;
+  PS2TimingStats _timing_stats;
   int _ps2clk;
   int _ps2data;
   UBaseType_t _config_task_priority = DEFAULT_TASK_PRIORITY;

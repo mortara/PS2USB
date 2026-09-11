@@ -90,9 +90,12 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::SET_RESET_LEDS:  // set/reset LEDs
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set/reset LEDs command received");
-      while (write(0xAF) != 0) delay(1);
+      // 0xFA is the PS/2 ACK byte (see PS2dev::ack()) — 0xAF was a
+      // transposed-digit typo that sent an invalid response, which a real
+      // PS/2 host would likely treat as a protocol error and retry.
+      while (write(0xFA) != 0) delay(1);
       if (!read(&val)) {
-        while (write(0xAF) != 0) delay(1);
+        while (write(0xFA) != 0) delay(1);
         _led_scroll_lock = ((val & 1) != 0);
         _led_num_lock = ((val & 2) != 0);
         _led_caps_lock = ((val & 4) != 0);

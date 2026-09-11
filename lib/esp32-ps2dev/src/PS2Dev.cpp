@@ -1,4 +1,5 @@
 #include "PS2Dev.hpp"
+#include <esp_timer.h>
 
 namespace esp32_ps2dev {
 
@@ -196,17 +197,30 @@ QueueHandle_t PS2dev::get_packet_queue_handle() { return _queue_packet; }
 
 int IRAM_ATTR PS2dev::send_packet_to_queue(const PS2Packet& packet, TickType_t ticks_to_wait) {
   auto packet_copy = new PS2Packet(packet);
+  packet_copy->queued_at_us = esp_timer_get_time();
   if (xQueueSend(_queue_packet, &packet_copy, ticks_to_wait) == pdTRUE) {
     return 0;
   }
   delete packet_copy;
+  taskENTER_CRITICAL(&_mutex_stats);
+  ++_timing_stats.dropped;
+  taskEXIT_CRITICAL(&_mutex_stats);
   return -1;
+}
+
+PS2TimingStats PS2dev::get_timing_stats() {
+  taskENTER_CRITICAL(&_mutex_stats);
+  PS2TimingStats stats = _timing_stats;
+  taskEXIT_CRITICAL(&_mutex_stats);
+  stats.pending = uxQueueMessagesWaiting(_queue_packet);
+  return stats;
 }
 
 void PS2dev::set_clk_half_period_micros(uint32_t clk_half_period_micros) { _config_clk_half_period_micros = clk_half_period_micros; }
 void PS2dev::set_byte_interval_micros(uint32_t byte_interval_micros) { _config_byte_interval_micros = byte_interval_micros; }
 uint32_t PS2dev::get_clk_half_period_micros() { return _config_clk_half_period_micros; }
 uint32_t PS2dev::get_byte_interval_micros() { return _config_byte_interval_micros; }
+int PS2dev::get_clk_pin() { return _ps2clk; }
 
 void _taskfn_process_host_request(void* arg) {
   PS2dev* ps2dev = (PS2dev*)arg;
@@ -229,13 +243,28 @@ void _taskfn_send_packet(void* arg) {
   while (true) {
     PS2Packet* packet;
     if (xQueueReceive(ps2dev->get_packet_queue_handle(), &packet, portMAX_DELAY) == pdTRUE) {
+      const uint64_t queue_us = esp_timer_get_time() - packet->queued_at_us;
+      taskENTER_CRITICAL(&ps2dev->_mutex_stats);
+      if (queue_us > ps2dev->_timing_stats.max_queue_us) ps2dev->_timing_stats.max_queue_us = queue_us;
+      taskEXIT_CRITICAL(&ps2dev->_mutex_stats);
       xSemaphoreTake(ps2dev->get_bus_mutex_handle(), portMAX_DELAY);
       for (int i = 0; i < packet->len; i++) {
         bool byte_sent = false;
         while (!byte_sent) {
           if (ps2dev->get_bus_state() == PS2dev::BusState::IDLE) {
+            // The byte-interval wait is inside the same critical section as
+            // write()'s bit-bang (rather than a plain delayMicroseconds()
+            // before it) so the whole byte-send sequence is atomic and can't
+            // be preempted mid-wait — confirmed on hardware that an
+            // unprotected wait here could occasionally balloon to 100+ms if
+            // the task got swapped out during it, invisible to the retry
+            // count below since write() itself never saw the bus as busy.
+            portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+            taskENTER_CRITICAL(&mux);
             delayMicroseconds(ps2dev->get_byte_interval_micros());
-            if (ps2dev->write(packet->data[i]) == 0) {
+            int wrote = ps2dev->write(packet->data[i]);
+            taskEXIT_CRITICAL(&mux);
+            if (wrote == 0) {
               byte_sent = true;
             }
           }
@@ -247,6 +276,11 @@ void _taskfn_send_packet(void* arg) {
         }
       }
       xSemaphoreGive(ps2dev->get_bus_mutex_handle());
+      const uint64_t total_us = esp_timer_get_time() - packet->queued_at_us;
+      taskENTER_CRITICAL(&ps2dev->_mutex_stats);
+      ++ps2dev->_timing_stats.sent;
+      if (total_us > ps2dev->_timing_stats.max_total_us) ps2dev->_timing_stats.max_total_us = total_us;
+      taskEXIT_CRITICAL(&ps2dev->_mutex_stats);
     }
     delete packet;
   }

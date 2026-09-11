@@ -129,7 +129,7 @@ void handleKeyboardEvent(AsyncWebServerRequest *request) {
 
     MyEspUsbHost.lastKey.time = millis();
     MyEspUsbHost.lastKey.keycode = keycode;
-    MyEspUsbHost.lastKey.totalPresses++;
+    MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
     pmLogging.LogLn("[WEB] Keyboard " + action + " keycode " + String(keycode));
     request->redirect("/");
 }
@@ -158,7 +158,7 @@ void handleMouseEvent(AsyncWebServerRequest *request) {
             MyEspUsbHost.lastMouseMove.totalPs2X += dx;
             MyEspUsbHost.lastMouseMove.totalPs2Y += dy;
             MyEspUsbHost.lastMouseMove.totalWheel += wheel;
-            MyEspUsbHost.lastMouseMove.totalMoves++;
+            MyEspUsbHost.lastMouseMove.totalMoves = MyEspUsbHost.lastMouseMove.totalMoves + 1;
             pmLogging.LogLn("[WEB] Mouse move dx=" + String(dx) + " dy=" + String(dy) + " wheel=" + String(wheel));
         }
 
@@ -207,6 +207,8 @@ void handleMouseEvent(AsyncWebServerRequest *request) {
 
     request->send(400, "text/plain", "Unsupported mouse event");
 }
+
+#include "mousecurve_web.hpp"
 
 void handleMouseSettings(AsyncWebServerRequest *request) {
     uint16_t clockHalf = (uint16_t)postInt(request, "clockHalf", PS2Devices.GetMouseClockHalfPeriodMicros(), 30, 80);
@@ -436,6 +438,8 @@ void handleRoot(AsyncWebServerRequest *request) {
             "</form>"
             "</div>";
 
+    html += mouseCurveEditor();
+
     // Activity
     if (anyConnected) {
         html += "<h2>Activity</h2>";
@@ -451,6 +455,19 @@ void handleRoot(AsyncWebServerRequest *request) {
             }
             html += "</div>";
         }
+
+        // Read RAM counters only; never log from the timing-sensitive tasks.
+        html += "<div class='card'><b>PS/2 timing since boot</b><br>";
+        auto appendTiming = [&](const char *name, const esp32_ps2dev::PS2TimingStats &stats) {
+            html += String(name) + ": sent " + String(stats.sent) +
+                    ", dropped " + String(stats.dropped) +
+                    ", queued " + String(stats.pending) +
+                    ", max queue " + String((double)stats.max_queue_us / 1000.0, 2) +
+                    " ms, max enqueue-to-send " + String((double)stats.max_total_us / 1000.0, 2) + " ms<br>";
+        };
+        appendTiming("Keyboard", PS2Devices.GetKeyboardTimingStats());
+        appendTiming("Mouse", PS2Devices.GetMouseTimingStats());
+        html += "<span class='dim'>Queue excludes the packet currently sending. Times start at PS/2 enqueue; USB and mouse sampling latency are excluded. Total time is recorded after transmission.</span></div>";
 
         if (hasMouse) {
             html += "<div class='card'><b>Mouse</b><br>";
@@ -473,6 +490,11 @@ void handleRoot(AsyncWebServerRequest *request) {
             html += "<span class='dim'>Adapter speed: " + String(MyEspUsbHost.GetMouseSpeedPercent()) + "%</span><br>";
 
             // Movement
+            const uint8_t mouseId = PS2Devices.GetMouseDeviceId();
+            html += "<span class='dim'>PS/2 device ID: " + String(mouseId) +
+                    " &mdash; wheel mode: " + String(mouseId ? "enabled" : "not negotiated") + "</span><br>";
+            html += "<span class='dim'>USB decoded wheel total (signed): " +
+                    String(MyEspUsbHost.lastMouseMove.totalWheel) + "</span><br>";
             if (MyEspUsbHost.lastMouseMove.time == 0) {
                 html += "<span class='none'>No movement yet</span><br>";
             } else {
