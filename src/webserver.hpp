@@ -82,6 +82,9 @@ void handleReboot(AsyncWebServerRequest *request) {
     ESP.restart();
 }
 
+// The input handlers below do not log: pmLogging writes every line to flash
+// synchronously, which stalls the whole chip for a moment on each click, key
+// or move sent from the page. The activity cards show the same information.
 void handleKeyboardEvent(AsyncWebServerRequest *request) {
     String text = postValue(request, "text");
     if (text.length() > 0) {
@@ -90,7 +93,6 @@ void handleKeyboardEvent(AsyncWebServerRequest *request) {
         strncpy(cmd.text, text.c_str(), sizeof(cmd.text) - 1);
         cmd.text[sizeof(cmd.text) - 1] = '\0';
         ps2Enqueue(cmd);
-        pmLogging.LogLn("[WEB] Keyboard text sent (" + String(text.length()) + " bytes)");
         request->redirect("/");
         return;
     }
@@ -130,7 +132,6 @@ void handleKeyboardEvent(AsyncWebServerRequest *request) {
     MyEspUsbHost.lastKey.time = millis();
     MyEspUsbHost.lastKey.keycode = keycode;
     MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
-    pmLogging.LogLn("[WEB] Keyboard " + action + " keycode " + String(keycode));
     request->redirect("/");
 }
 
@@ -159,7 +160,6 @@ void handleMouseEvent(AsyncWebServerRequest *request) {
             MyEspUsbHost.lastMouseMove.totalPs2Y += dy;
             MyEspUsbHost.lastMouseMove.totalWheel += wheel;
             MyEspUsbHost.lastMouseMove.totalMoves = MyEspUsbHost.lastMouseMove.totalMoves + 1;
-            pmLogging.LogLn("[WEB] Mouse move dx=" + String(dx) + " dy=" + String(dy) + " wheel=" + String(wheel));
         }
 
         request->redirect("/");
@@ -200,7 +200,6 @@ void handleMouseEvent(AsyncWebServerRequest *request) {
             request->send(400, "text/plain", "Unsupported mouse button action");
             return;
         }
-        pmLogging.LogLn("[WEB] Mouse " + String(label) + " " + action);
         request->redirect("/");
         return;
     }
@@ -301,6 +300,9 @@ void handleRoot(AsyncWebServerRequest *request) {
         "@media(max-width:720px){body{padding:12px}.card{display:block;min-width:0;margin-right:0}.wide{min-width:0}table{font-size:.88rem}h1{font-size:1.3rem}}"
         "</style>"
         "</head><body>";
+    // The page grows to well over 10 KB. Reserving it once avoids dozens of
+    // reallocations (and the heap fragmentation they cause) on every refresh.
+    html.reserve(24000);
 
     html += "<h1>ESP32 PS/2 Adapter &mdash; " + String(WiFi.getHostname()) + "</h1>";
     html += "<div class='topbar'><span>Uptime: " + String(hr) + "h " + String(min % 60) + "m " + String(sec % 60) + "s</span>"

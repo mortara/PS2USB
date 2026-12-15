@@ -4,12 +4,23 @@
 
 namespace esp32_ps2dev {
 
+// How long the host may take to send the argument byte of a two-byte command
+// (sample rate, resolution) after our ACK. With no wait, a slow host missed
+// the window and its argument was then read as an unknown command.
+const uint64_t HOST_ARGUMENT_TIMEOUT_MILLIS = 25;
+const int16_t MOUSE_COUNT_LIMIT = 32767;
+
+static int16_t clamp_count(int32_t value, int32_t limit) {
+  return value > limit ? limit : (value < -limit ? -limit : value);
+}
+
 const uint32_t MOUSE_CLICK_PRESSING_DURATION_MILLIS = 100;
 const uint32_t MOUSE_BUTTON_REPORT_QUEUE_WAIT_MILLIS = 0;
 
 PS2Mouse::PS2Mouse(int clk, int data) : PS2dev(clk, data) {}
 void PS2Mouse::begin(bool restore_internal_state) {
   PS2dev::begin();
+  _persist_state = restore_internal_state;
 
   auto ret = nvs_flash_init();
   if (ret != ESP_OK) {
@@ -37,6 +48,10 @@ void PS2Mouse::begin(bool restore_internal_state) {
 
 int PS2Mouse::reply_to_host(uint8_t host_cmd) {
   uint8_t val;
+  // Any host command empties the output buffer. Movement queued before it
+  // would otherwise be sent in between the host's command/response pairs
+  // (and be mistaken for responses) during the host's init sequence.
+  if ((Command)host_cmd != Command::RESEND) flush_packet_queue();
   if (_mode == Mode::WRAP_MODE) {
     switch ((Command)host_cmd) {
       case Command::SET_WRAP_MODE:  // set wrap mode
@@ -79,7 +94,16 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::RESEND:  // resend
       PS2DEV_LOGD("PS2Mouse::reply_to_host: Resend command received");
-      ack();
+      // Repeat what was sent last. Answering with ACK instead put a stray
+      // 0xFA into the stream, which the host could take for a packet start.
+      {
+        const PS2Packet last = _last_packet;
+        for (uint8_t i = 0; i < last.len; i++) {
+          delayMicroseconds(_config_byte_interval_micros);
+          write_blocking(last.data[i]);
+        }
+        delayMicroseconds(_config_byte_interval_micros);
+      }
       break;
     case Command::SET_DEFAULTS:  // set defaults
       PS2DEV_LOGD("PS2Mouse::reply_to_host: Set defaults command received");
@@ -109,7 +133,7 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::SET_SAMPLE_RATE:  // set sample rate
       ack();
-      if (read(&val) == 0) {
+      if (read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS) == 0) {
         switch (val) {
           case 10:
           case 20:
@@ -145,7 +169,7 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
                                            _last_sample_rate[1], _last_sample_rate[2]);
         _has_wheel = id != 0;
         _has_4th_and_5th_buttons = id == 4;
-        write(id);
+        write_blocking(id);
         delayMicroseconds(_config_byte_interval_micros);
         if (id != current) _save_internal_state_to_nvs();
       }
@@ -188,7 +212,7 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::SET_RESOLUTION:  // set resolution
       ack();
-      if (read(&val) == 0 && val <= 3) {
+      if (read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS) == 0 && val <= 3) {
         _resolution = (ResolutionCode)val;
         PS2DEV_LOGD(std::string("PS2Mouse::reply_to_host: Set resolution command received: ") + String(val, HEX).c_str());
         ack();
@@ -236,9 +260,18 @@ uint8_t PS2Mouse::get_scale_code() { return (uint8_t)_scale; }
 uint8_t PS2Mouse::get_mode_code() { return (uint8_t)_mode; }
 void PS2Mouse::move(int16_t x, int16_t y, int8_t wheel) {
   taskENTER_CRITICAL(&_mutex_counter);
-  _count_x += x;
-  _count_y += y;
-  _count_z += wheel;
+  // Saturate instead of wrapping around if the host is not collecting.
+  _count_x = clamp_count(int32_t(_count_x) + x, MOUSE_COUNT_LIMIT);
+  _count_y = clamp_count(int32_t(_count_y) + y, MOUSE_COUNT_LIMIT);
+  _count_z = clamp_count(int32_t(_count_z) + wheel, MOUSE_COUNT_LIMIT);
+  _count_or_button_changed = true;
+  taskEXIT_CRITICAL(&_mutex_counter);
+}
+
+void PS2Mouse::on_packet_discarded() {
+  // The dropped packet may have carried a button change: have the poll task
+  // report the current state again.
+  taskENTER_CRITICAL(&_mutex_counter);
   _count_or_button_changed = true;
   taskEXIT_CRITICAL(&_mutex_counter);
 }
@@ -323,9 +356,9 @@ void PS2Mouse::click(Button button) {
 
 void PS2Mouse::move_and_buttons(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5) {
   taskENTER_CRITICAL(&_mutex_counter);
-  _count_x += x;
-  _count_y += y;
-  _count_z += wheel;
+  _count_x = clamp_count(int32_t(_count_x) + x, MOUSE_COUNT_LIMIT);
+  _count_y = clamp_count(int32_t(_count_y) + y, MOUSE_COUNT_LIMIT);
+  _count_z = clamp_count(int32_t(_count_z) + wheel, MOUSE_COUNT_LIMIT);
   _button_left = left ? 1 : 0;
   _button_right = right ? 1 : 0;
   _button_middle = middle ? 1 : 0;
@@ -394,27 +427,42 @@ PS2Packet PS2Mouse::make_packet(int16_t x, int16_t y, int8_t wheel, bool left, b
 
 PS2Packet PS2Mouse::get_packet() {
   taskENTER_CRITICAL(&_mutex_counter);
-  PS2Packet packet = make_packet(_count_x, _count_y, _count_z, _button_left, _button_right, _button_middle, _button_4th, _button_5th);
+  PS2Packet packet = make_packet(_count_x, _count_y, clamp_count(_count_z, 127), _button_left, _button_right, _button_middle, _button_4th,
+                                 _button_5th);
   taskEXIT_CRITICAL(&_mutex_counter);
   return packet;
 }
 
 PS2Packet PS2Mouse::get_packet_and_reset_counter() {
   taskENTER_CRITICAL(&_mutex_counter);
-  PS2Packet packet = make_packet(_count_x, _count_y, _count_z, _button_left, _button_right, _button_middle, _button_4th, _button_5th);
-  _count_x = 0;
-  _count_y = 0;
-  _count_z = 0;
+  // Report only as much as one packet can carry and keep the rest for the
+  // next one. Zeroing the counters threw the excess of a fast movement away
+  // and flagged the packet as overflowed, which some hosts discard entirely.
+  // With 2:1 scaling the reported value is doubled, so take half as much.
+  const int32_t axis_limit = _scale == Scale::TWO_ONE ? 127 : 255;
+  const int16_t x = clamp_count(_count_x, axis_limit);
+  const int16_t y = clamp_count(_count_y, axis_limit);
+  // The wheel field is 4 bits wide in the 5-button format, 8 bits otherwise.
+  int16_t z = _count_z;
+  if (_has_4th_and_5th_buttons) {
+    z = z > 7 ? 7 : (z < -8 ? -8 : z);
+  } else {
+    z = clamp_count(z, 127);
+  }
+  PS2Packet packet = make_packet(x, y, z, _button_left, _button_right, _button_middle, _button_4th, _button_5th);
+  _count_x -= x;
+  _count_y -= y;
+  _count_z -= z;
   _count_x_overflow = 0;
   _count_y_overflow = 0;
-  _count_or_button_changed = false;
+  _count_or_button_changed = _count_x != 0 || _count_y != 0 || _count_z != 0;
   taskEXIT_CRITICAL(&_mutex_counter);
   return packet;
 }
 
 // Send a report to the host immediately.
 // Use with care, this function ignore the sample rate specified by the host.
-void IRAM_ATTR PS2Mouse::send_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5) {
+void PS2Mouse::send_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5) {
   PS2Packet packet = make_packet(x, y, wheel, left, right, middle, button_4, button_5);
   if (_data_reporting_enabled) {
     send_packet_to_queue(packet);
@@ -429,6 +477,9 @@ void PS2Mouse::send_button_report(int16_t x, int16_t y, int8_t wheel, bool left,
 }
 
 void PS2Mouse::_save_internal_state_to_nvs() {
+  // Called from the host-command handler. Without restore-on-boot the saved
+  // state is never read back, so don't stall the host's init with flash writes.
+  if (!_persist_state) return;
   auto ret = nvs_set_u8(_nvs_handle, "hasWheel", _has_wheel);
   if (ret != ESP_OK) {
     PS2DEV_LOGE("PS2Mouse::_save_internal_state_to_nvs: nvs_set_u8 failed to save hasWheel.");
@@ -495,13 +546,17 @@ void PS2Mouse::_send_status() {
 
 void _taskfn_poll_mouse_count(void* arg) {
   PS2Mouse* ps2mouse = (PS2Mouse*)arg;
+  TickType_t last_wake = xTaskGetTickCount();
   while (true) {
     if (ps2mouse->data_reporting_enabled() && ps2mouse->is_count_or_button_changed()) {
       ps2mouse->send_packet_to_queue(ps2mouse->get_packet_and_reset_counter());
     }
     uint8_t sample_rate = ps2mouse->get_sample_rate();
     uint32_t report_interval_ms = sample_rate ? (1000 / sample_rate) : 10;
-    delay(report_interval_ms);
+    // Fixed period: a plain delay() added the loop's own run time to every
+    // interval, so the real report rate drifted below the negotiated one.
+    TickType_t period = pdMS_TO_TICKS(report_interval_ms);
+    vTaskDelayUntil(&last_wake, period ? period : 1);
   }
   vTaskDelete(NULL);
 }

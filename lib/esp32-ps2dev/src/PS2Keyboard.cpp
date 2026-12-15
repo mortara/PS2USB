@@ -2,6 +2,10 @@
 
 namespace esp32_ps2dev {
 
+// How long the host may take to send the argument byte of a two-byte command
+// (LEDs, typematic rate, scan code set) after our ACK.
+static const uint64_t HOST_ARGUMENT_TIMEOUT_MILLIS = 25;
+
 PS2Keyboard::PS2Keyboard(int clk, int data) : PS2dev(clk, data) {}
 void PS2Keyboard::begin(bool restore_internal_state) {
   PS2dev::begin();
@@ -69,7 +73,7 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
     case Command::SET_TYPEMATIC_RATE:  // set typematic rate
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set typematic rate command received");
       ack();
-      if (!read(&val)) ack();  // do nothing with the rate
+      if (!read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS)) ack();  // do nothing with the rate
       break;
     case Command::GET_DEVICE_ID:  // get device id
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Get device id command received");
@@ -80,7 +84,7 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
     case Command::SET_SCAN_CODE_SET:  // set scan code set
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set scan code set command received");
       ack();
-      if (!read(&val)) ack();  // do nothing with the rate
+      if (!read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS)) ack();  // do nothing with the rate
       break;
     case Command::ECHO:  // echo
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Echo command received");
@@ -94,7 +98,7 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
       // transposed-digit typo that sent an invalid response, which a real
       // PS/2 host would likely treat as a protocol error and retry.
       while (write(0xFA) != 0) delay(1);
-      if (!read(&val)) {
+      if (!read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS)) {
         while (write(0xFA) != 0) delay(1);
         _led_scroll_lock = ((val & 1) != 0);
         _led_num_lock = ((val & 2) != 0);
@@ -111,6 +115,8 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
 }
 
 void PS2Keyboard::keydown(scancodes::Key key) {
+  // An out-of-range key would index past the scan code tables.
+  if ((unsigned)key >= (unsigned)scancodes::K_KEY_COUNT) return;
   if (!_data_reporting_enabled) return;
   PS2Packet packet;
   packet.len = scancodes::MAKE_CODES_LEN[key];
@@ -121,6 +127,7 @@ void PS2Keyboard::keydown(scancodes::Key key) {
 }
 
 void PS2Keyboard::keyup(scancodes::Key key) {
+  if ((unsigned)key >= (unsigned)scancodes::K_KEY_COUNT) return;
   if (!_data_reporting_enabled) return;
   PS2Packet packet;
   packet.len = scancodes::BREAK_CODES_LEN[key];

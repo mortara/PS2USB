@@ -30,11 +30,11 @@ PS2DevicesClass::~PS2DevicesClass()
 static const BaseType_t PS2DEV_TASK_CORE = 0;
 static const UBaseType_t PS2DEV_TASK_PRIORITY = 10;
 
+// The PS/2 library sets up its own pins (open-drain, released). Switching
+// them to push-pull OUTPUT here first pulled CLK and DATA low for a moment at
+// boot, which the host can read as the start of a byte.
 void PS2DevicesClass::InitKeyboard(int clock, int data)
 {
-    pinMode(clock, OUTPUT);
-    pinMode(data, OUTPUT);
-
     _keyboard = new esp32_ps2dev::PS2Keyboard(clock, data);
     _keyboard->config(PS2DEV_TASK_PRIORITY, PS2DEV_TASK_CORE);
     _keyboard->begin();
@@ -43,8 +43,6 @@ void PS2DevicesClass::InitKeyboard(int clock, int data)
 
 void PS2DevicesClass::InitMouse(int clock, int data)
 {
-    pinMode(clock, OUTPUT);
-    pinMode(data, OUTPUT);
     _mouse = new esp32_ps2dev::PS2Mouse(clock, data);
     _mouse->config(PS2DEV_TASK_PRIORITY, PS2DEV_TASK_CORE);
     _mouse->set_clk_half_period_micros(DEFAULT_MOUSE_CLK_HALF_MICROS);

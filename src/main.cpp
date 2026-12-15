@@ -339,4 +339,7 @@ void loop()
     }
 
     DebugKeys();
+    // Without a pause this loop spun at full speed and kept core 1 busy
+    // for nothing but polling the debug console.
+    delay(10);
 }

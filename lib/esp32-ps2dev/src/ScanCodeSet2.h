@@ -136,6 +136,10 @@ typedef enum {
   K_MEDIA_WWW_STOP,
   K_MEDIA_WWW_REFRESH,
   K_MEDIA_WWW_FAVORITES,
+  // ISO key between left Shift and Z ("<>|" on a German layout).
+  K_NONUS_BACKSLASH,
+  // Number of keys; not a key. Must stay last.
+  K_KEY_COUNT,
 } Key;
 
 const uint8_t MAKE_K_A[] = {0x1C};
@@ -263,6 +267,7 @@ const uint8_t MAKE_K_MEDIA_WWW_FORWARD[] = {0xE0, 0x30};
 const uint8_t MAKE_K_MEDIA_WWW_STOP[] = {0xE0, 0x28};
 const uint8_t MAKE_K_MEDIA_WWW_REFRESH[] = {0xE0, 0x20};
 const uint8_t MAKE_K_MEDIA_WWW_FAVORITES[] = {0xE0, 0x18};
+const uint8_t MAKE_K_NONUS_BACKSLASH[] = {0x61};
 
 const uint8_t BREAK_K_A[] = {0xF0, 0x1C};
 const uint8_t BREAK_K_B[] = {0xF0, 0x32};
@@ -389,6 +394,7 @@ const uint8_t BREAK_K_MEDIA_WWW_FORWARD[] = {0xE0, 0xF0, 0x30};
 const uint8_t BREAK_K_MEDIA_WWW_STOP[] = {0xE0, 0xF0, 0x28};
 const uint8_t BREAK_K_MEDIA_WWW_REFRESH[] = {0xE0, 0xF0, 0x20};
 const uint8_t BREAK_K_MEDIA_WWW_FAVORITES[] = {0xE0, 0xF0, 0x18};
+const uint8_t BREAK_K_NONUS_BACKSLASH[] = {0xF0, 0x61};
 
 const uint8_t* const MAKE_CODES[] = {MAKE_K_A,
                                      MAKE_K_B,
@@ -514,7 +520,8 @@ const uint8_t* const MAKE_CODES[] = {MAKE_K_A,
                                      MAKE_K_MEDIA_WWW_FORWARD,
                                      MAKE_K_MEDIA_WWW_STOP,
                                      MAKE_K_MEDIA_WWW_REFRESH,
-                                     MAKE_K_MEDIA_WWW_FAVORITES};
+                                     MAKE_K_MEDIA_WWW_FAVORITES,
+                                     MAKE_K_NONUS_BACKSLASH};
 
 const uint8_t MAKE_CODES_LEN[] = {sizeof(MAKE_K_A),
                                   sizeof(MAKE_K_B),
@@ -640,7 +647,8 @@ const uint8_t MAKE_CODES_LEN[] = {sizeof(MAKE_K_A),
                                   sizeof(MAKE_K_MEDIA_WWW_FORWARD),
                                   sizeof(MAKE_K_MEDIA_WWW_STOP),
                                   sizeof(MAKE_K_MEDIA_WWW_REFRESH),
-                                  sizeof(MAKE_K_MEDIA_WWW_FAVORITES)};
+                                  sizeof(MAKE_K_MEDIA_WWW_FAVORITES),
+                                  sizeof(MAKE_K_NONUS_BACKSLASH)};
 
 const uint8_t* const BREAK_CODES[] = {BREAK_K_A,
                                       BREAK_K_B,
@@ -766,7 +774,8 @@ const uint8_t* const BREAK_CODES[] = {BREAK_K_A,
                                       BREAK_K_MEDIA_WWW_FORWARD,
                                       BREAK_K_MEDIA_WWW_STOP,
                                       BREAK_K_MEDIA_WWW_REFRESH,
-                                      BREAK_K_MEDIA_WWW_FAVORITES};
+                                      BREAK_K_MEDIA_WWW_FAVORITES,
+                                      BREAK_K_NONUS_BACKSLASH};
 
 const uint8_t BREAK_CODES_LEN[] = {sizeof(BREAK_K_A),
                                    sizeof(BREAK_K_B),
@@ -892,7 +901,13 @@ const uint8_t BREAK_CODES_LEN[] = {sizeof(BREAK_K_A),
                                    sizeof(BREAK_K_MEDIA_WWW_FORWARD),
                                    sizeof(BREAK_K_MEDIA_WWW_STOP),
                                    sizeof(BREAK_K_MEDIA_WWW_REFRESH),
-                                   sizeof(BREAK_K_MEDIA_WWW_FAVORITES)};
+                                   sizeof(BREAK_K_MEDIA_WWW_FAVORITES),
+                                   sizeof(BREAK_K_NONUS_BACKSLASH)};
+
+static_assert(sizeof(MAKE_CODES) / sizeof(MAKE_CODES[0]) == K_KEY_COUNT, "MAKE_CODES must match Key");
+static_assert(sizeof(MAKE_CODES_LEN) == K_KEY_COUNT, "MAKE_CODES_LEN must match Key");
+static_assert(sizeof(BREAK_CODES) / sizeof(BREAK_CODES[0]) == K_KEY_COUNT, "BREAK_CODES must match Key");
+static_assert(sizeof(BREAK_CODES_LEN) == K_KEY_COUNT, "BREAK_CODES_LEN must match Key");
 
 }  // namespace scancodes
 

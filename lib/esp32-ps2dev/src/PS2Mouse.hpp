@@ -63,6 +63,9 @@ class PS2Mouse : public PS2dev {
   PS2Packet get_packet_and_reset_counter();
   void send_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5);
   void send_button_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5);
+  // A mouse packet the host interrupted is dropped, never finished later.
+  bool discard_packet_on_host_interrupt() override { return true; }
+  void on_packet_discarded() override;
 
  protected:
   void _send_status();
@@ -73,6 +76,8 @@ class PS2Mouse : public PS2dev {
   bool _has_wheel = false;
   bool _has_4th_and_5th_buttons = false;
   bool _data_reporting_enabled = false;
+  // Only write state to flash if begin() was asked to restore it on boot.
+  bool _persist_state = false;
   ResolutionCode _resolution = ResolutionCode::RES_4;
   Scale _scale = Scale::ONE_ONE;
   Mode _mode = Mode::STREAM_MODE;
@@ -83,7 +88,7 @@ class PS2Mouse : public PS2dev {
   uint8_t _count_x_overflow = 0;
   int16_t _count_y = 0;
   uint8_t _count_y_overflow = 0;
-  int8_t _count_z = 0;
+  int16_t _count_z = 0;
   uint8_t _button_left = 0;
   uint8_t _button_right = 0;
   uint8_t _button_middle = 0;

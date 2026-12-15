@@ -29,7 +29,6 @@ public:
     // Reset on device connect/disconnect so a device swap can't leave stale
     // state that suppresses a genuine first press or fires a spurious release.
     uint8_t lastRawModifiers = 0;
-    uint8_t prevReportIdButtons = 0;
     uint8_t prevButtons = 0;
 
     // Last seen boot-protocol 6-key array, diffed directly from the raw HID
@@ -105,14 +104,18 @@ public:
     } hidDesc;
 
     volatile unsigned long ignoreMouseMoveUntil = 0;
+    // Set once EspUsbHost's onMouse() has delivered a report for the mouse
+    // interface; until then onHIDInput() decodes mouse reports itself.
+    volatile bool libDeliversMouse = false;
     volatile uint16_t mouseSpeedPercent = 75;
     volatile uint16_t mouseClockHalfMicros = 50;
     volatile uint16_t mouseByteIntervalMicros = 500;
 
     // Parsed mouse report layout derived from the HID descriptor.
-    // Bit offsets are relative to the report payload (after the library strips the report-ID byte).
+    // Bit offsets are relative to the report payload (after the report-ID byte, if any).
     struct HidMouseLayout {
         bool     valid = false;
+        uint8_t  interfaceNumber = 0; // HID interface the mouse report belongs to
         uint8_t  reportId = 0;       // 0 = device has no report IDs
 
         uint16_t buttonBitOffset = 0;

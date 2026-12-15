@@ -5,6 +5,7 @@
 #include <stack>
 
 #include "Arduino.h"
+#include <driver/gpio.h>
 #include "Log.hpp"
 
 namespace esp32_ps2dev {
@@ -26,7 +27,10 @@ const BaseType_t DEFAULT_TASK_CORE = APP_CPU_NUM;
 class PS2Packet {
  public:
   uint64_t queued_at_us = 0;
-  uint8_t len;
+  // Value of the host-command counter when the packet was queued. A packet
+  // queued before a later host command is stale (see _taskfn_send_packet).
+  uint32_t cmd_seq = 0;
+  uint8_t len = 0;
   uint8_t data[16];
 };
 
@@ -50,7 +54,18 @@ class PS2dev {
 
   void config(UBaseType_t task_priority, BaseType_t task_core);
   void begin();
+  // Returns 0 on success, -1 if the bus was not idle (nothing sent), -2 if the
+  // host inhibited the bus mid-byte (the byte was NOT received by the host).
   int write(unsigned char data);
+  // Retries write() once per millisecond until it succeeds or max_wait_ms passed.
+  int write_blocking(unsigned char data, uint32_t max_wait_ms = 50);
+  // Drops every packet that is still waiting in the send queue.
+  void flush_packet_queue();
+  // A device that returns true here (the mouse) drops a packet the host
+  // interrupted instead of sending its remaining bytes later: the host has
+  // already thrown the first bytes away, so the tail would shift its framing.
+  virtual bool discard_packet_on_host_interrupt() { return false; }
+  virtual void on_packet_discarded() {}
   int read(unsigned char* data, uint64_t timeout_ms = 0);
   virtual int reply_to_host(uint8_t host_cmd) = 0;
   BusState get_bus_state();
@@ -66,6 +81,12 @@ class PS2dev {
 
  protected:
   friend void _taskfn_send_packet(void* arg);
+  friend void _taskfn_process_host_request(void* arg);
+  volatile uint32_t _host_cmd_seq = 0;
+  // esp_timer time at which write() last finished a byte.
+  volatile int64_t _last_byte_end_us = 0;
+  // Last thing sent to the host, repeated on a Resend (0xFE) request.
+  PS2Packet _last_packet;
   portMUX_TYPE _mutex_stats = portMUX_INITIALIZER_UNLOCKED;
   PS2TimingStats _timing_stats;
   int _ps2clk;
