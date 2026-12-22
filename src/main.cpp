@@ -151,6 +151,7 @@ void loop() {
         return;
     }
     handleDebugKeys();
+    MyEspUsbHost.recoverLostHub();
     // Without a pause this loop would keep core 1 busy with nothing but polling.
     delay(10);
 }

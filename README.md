@@ -28,6 +28,7 @@ File in `src/`          | Purpose
 `main.cpp`              | Pins, DIP switches, tasks, debug keys
 `usbhost`               | USB callbacks, state per device, forwarding to PS/2
 `hid_mouse.h`           | HID report descriptor parser and mouse report decoder
+`hub_watchdog.h`        | Decides when to restart the USB port after a hub failure
 `usb_keymap.h`          | USB key codes to PS/2 keys
 `mousecurve.h`          | Mouse speed and response curve
 `mouse_settings`, `setting_range.h` | Stored mouse settings; limits and defaults of all settings
@@ -175,7 +176,12 @@ version, enter the 3.3.10 packages in `[env:usb-probe-3310]`.
 Restore the adapter afterwards with `pio run -e esp32s3 -t upload` via UART.
 
 Currently my main problem is the USB Host implementation on the ESP32:
- - It seems to have problems with USB hubs
+ - It seems to have problems with USB hubs. After a single failed status transfer
+   ESP-IDF drops all devices behind the hub and ignores it until it is replugged.
+   The adapter notices this and restarts the USB port, so keyboard and mouse
+   return after a few seconds (`[USB] Hub has lost all devices` in the log). If it
+   happens often, check the 5 V supply: use a self-powered hub, and do not charge
+   other devices, such as game controllers, on it.
 
 
 ### Mouse response curve

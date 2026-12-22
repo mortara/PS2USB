@@ -29,6 +29,8 @@ public:
 
     // Registers the callbacks and starts the library's own task.
     void init();
+    // Restarts the USB port if a hub has lost its devices. Call from loop().
+    void recoverLostHub();
     void DisplayInfo();
 };
 

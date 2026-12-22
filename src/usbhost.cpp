@@ -2,11 +2,13 @@
 #include "async_log.h"
 #include "elapsed.h"
 #include "hid_mouse.h"
+#include "hub_watchdog.h"
 #include "input_activity.h"
 #include "mouse_buttons.h"
 #include "mouse_settings.h"
 #include "ps2devices.h"
 #include "usb_keymap.h"
+#include "usb/usb_host.h"
 
 MyEspUsbHostClass MyEspUsbHost;
 
@@ -238,7 +240,8 @@ void onDeviceDisconnected(const EspUsbHostDeviceInfo &info) {
         releaseHeldInputs(*dev);
         *dev = {};
     }
-    logAsync("[USB] Disconnected");
+    logAsync("[USB] Disconnected: " + String(info.product) + " VID=0x" + String(info.vid, HEX) + " PID=0x" +
+             String(info.pid, HEX) + (info.isHub ? " (hub)" : ""));
 
     if (MyEspUsbHost.cachedAddress == info.address) {
         MyEspUsbHost.cachedAddress = 0;
@@ -367,6 +370,41 @@ void MyEspUsbHostClass::init() {
     const bool started = usb.begin(config);
     logAsync(started ? String("[USB] Host started (ready)")
                      : "[USB] Host FAILED to start/become ready, lastError=" + String(usb.lastErrorName()));
+}
+
+void MyEspUsbHostClass::recoverLostHub() {
+    const uint32_t CHECK_INTERVAL_MS = 250;
+    static HubWatchdog watchdog;
+    static uint32_t lastCheck = 0;
+    const uint32_t now = millis();
+    if (withinMillis(now, lastCheck, CHECK_INTERVAL_MS)) return;
+    lastCheck = now;
+
+    // Fails until the host has been started.
+    usb_host_lib_info_t hostInfo;
+    if (usb_host_lib_info(&hostInfo) != ESP_OK) return;
+
+    EspUsbHostDeviceInfo devices[ESP_USB_HOST_MAX_DEVICES];
+    const size_t count = usb.getDevices(devices, ESP_USB_HOST_MAX_DEVICES);
+    bool hasHub = false, hasOther = false;
+    for (size_t i = 0; i < count; i++) (devices[i].isHub ? hasHub : hasOther) = true;
+
+    switch (watchdog.update(now, hasHub, hasOther, count == 0 && hostInfo.num_devices == 0)) {
+        case HubWatchdog::Action::NONE:
+            break;
+        case HubWatchdog::Action::POWER_OFF:
+            logAsync("[USB] Hub has lost all devices, restarting the USB port");
+            usb_host_lib_set_root_port_power(false);
+            break;
+        case HubWatchdog::Action::POWER_ON:
+            if (usb_host_lib_set_root_port_power(true) == ESP_OK) watchdog.poweredOn();
+            break;
+        case HubWatchdog::Action::REBOOT:
+            logAsync("[USB] USB port does not restart, rebooting");
+            delay(2000);  // lets the log reach the flash
+            ESP.restart();
+            break;
+    }
 }
 
 void MyEspUsbHostClass::DisplayInfo() {
