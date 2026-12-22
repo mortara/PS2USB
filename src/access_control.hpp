@@ -2,6 +2,7 @@
 #include <ArduinoOTA.h>
 #include "pmCommonLib.hpp"
 #include "origin_check.h"
+#include "async_log.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -25,8 +26,8 @@ inline void setupAccessControl() {
     static const char otaPassword[] = OTA_PASSWORD;
 
     if (otaPassword[0] != '\0') ArduinoOTA.setPassword(otaPassword);
-    else pmLogging.LogLn("[SEC] WARNING: OTA has no password, see src/secrets.example.h");
-    if (webPassword[0] == '\0') pmLogging.LogLn("[SEC] WARNING: web interface has no password, see src/secrets.example.h");
+    else logAsync("[SEC] WARNING: OTA has no password, see src/secrets.example.h");
+    if (webPassword[0] == '\0') logAsync("[SEC] WARNING: web interface has no password, see src/secrets.example.h");
 
     pmCommonLib.WebServer.GetServer()->addMiddleware([](AsyncWebServerRequest *request, ArMiddlewareNext next) {
         // Browsers send Origin with cross-site form posts and WebSocket

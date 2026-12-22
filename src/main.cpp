@@ -57,7 +57,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
     // Not the payload: text sent to the keyboard may be a password, and the log
     // is stored in flash.
-    pmLogging.LogLn("[MQTT] " + topic_str + " (" + String(length) + " bytes)");
+    logAsync("[MQTT] " + topic_str + " (" + String(length) + " bytes)");
 }
 
 void setup() {
@@ -66,6 +66,7 @@ void setup() {
 
     Serial.begin(115200);
     Serial.println("Hello, world!");
+    startAsyncLog();
 
     Serial.println(ESP.getSdkVersion());
 
@@ -153,6 +154,7 @@ void Task1code( void * parameter) {
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/settings", handleMouseSettings, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/timing", handleMouseTiming, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse", handleMouseEvent, HTTP_POST);
+    pmCommonLib.WebServer.RegisterOn("/api/status", handleStatus, HTTP_GET);
     pmCommonLib.WebServer.RegisterOn("/", handleRoot, HTTP_GET);
 
     
@@ -322,25 +324,25 @@ void DebugKeys()
           pmCommonLib.WiFiManager.DisplayInfo();
           break;
       case 'R':
-          pmLogging.LogLn("Resetting WiFi and starting captive portal ...");
+          logAsync("Resetting WiFi and starting captive portal ...");
           pmCommonLib.WiFiManager.Disconnect();
           pmCommonLib.WiFiManager.StartCaptivePortal();
           break;
       case 'w':
           PS2Devices.MoveMouse(0, 10, 0);
-          pmLogging.LogLn("w");
+          logAsync("w");
           break;
       case 's':
           PS2Devices.MoveMouse(0, -10, 0);
-          pmLogging.LogLn("s");
+          logAsync("s");
           break;
       case 'a':  
           PS2Devices.MoveMouse(-10, 0, 0);
-          pmLogging.LogLn("a");
+          logAsync("a");
           break;
       case 'd':  
           PS2Devices.MoveMouse(10, 0, 0);
-          pmLogging.LogLn("d");
+          logAsync("d");
           break;
   }
 }

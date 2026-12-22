@@ -80,6 +80,12 @@ has to know which keyboard layout is active on the PC. Choose US (default) or
 German in the Keyboard section of the web interface. Characters without a key in
 that layout are skipped, and their number is logged.
 
+### Status as JSON
+
+The web page itself is static and polls `GET /api/status`, which returns the
+connected USB device, settings, last activity and PS/2 timing statistics.
+`?descriptor=1` adds the HID descriptor bytes, `?raw=1` the last raw mouse reports.
+
 ## Mouse detection
 
 When a USB mouse connects, the adapter reads its **HID report descriptor** — the machine-readable table the device provides that describes the exact binary layout of its input reports. The descriptor is parsed once at connect time to extract:

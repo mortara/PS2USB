@@ -3,6 +3,7 @@
 #include "pmCommonLib.hpp"
 #include "ps2devices.h"
 #include "usbhost.h"
+#include "async_log.h"
 #include "freertos/queue.h"
 
 // PS/2 command queue — used to marshal PS/2 calls from Core 0 (web/MQTT)
@@ -49,7 +50,7 @@ inline void ps2Enqueue(const PS2Cmd& cmd) {
         unsigned long now = millis();
         if (now - lastDropLogMillis > 500) {
             lastDropLogMillis = now;
-            pmLogging.LogLn("[PS2] Command queue full, dropping command (total dropped: " + String(ps2QueueDroppedCount) + ")");
+            logAsync("[PS2] Command queue full, dropping command (total dropped: " + String(ps2QueueDroppedCount) + ")");
         }
     }
 }

@@ -1,7 +1,93 @@
 #include "PS2Dev.hpp"
+#include <driver/gptimer.h>
+#include <esp_heap_caps.h>
+#include <esp_intr_alloc.h>
+#include <esp_private/gptimer.h>
 #include <esp_timer.h>
+#include <hal/gpio_ll.h>
+
+#include "TxFrame.hpp"
 
 namespace esp32_ps2dev {
+
+// Longest time write() waits for the interrupt to finish a byte. A byte takes
+// about 1 ms, so this only triggers if the interrupt does not run at all.
+static const uint32_t TX_TIMEOUT_MILLIS = 200;
+
+// Everything the interrupt touches. Must be in internal RAM, because the
+// interrupt also runs while flash and PSRAM are unavailable (flash writes).
+struct PS2dev::Transmitter {
+  struct Bus {
+    uint32_t clk;
+    uint32_t data;
+    __attribute__((always_inline)) bool clk_high() const { return gpio_ll_get_level(&GPIO, clk) != 0; }
+    __attribute__((always_inline)) bool data_high() const { return gpio_ll_get_level(&GPIO, data) != 0; }
+    __attribute__((always_inline)) void set_clk(bool high) { gpio_ll_set_level(&GPIO, clk, high); }
+    __attribute__((always_inline)) void set_data(bool high) { gpio_ll_set_level(&GPIO, data, high); }
+  };
+
+  gptimer_handle_t timer;
+  SemaphoreHandle_t finished;
+  Bus bus;
+  TxFrame frame;
+  volatile bool active;
+  volatile TxResult result;
+  uint32_t tick_us;         // quarter clock period
+  int64_t next_step_us;     // earliest time for the next step
+  volatile int64_t end_us;  // time at which the last frame ended
+
+  static bool on_tick(gptimer_handle_t timer, const gptimer_alarm_event_data_t* event, void* arg);
+};
+
+bool IRAM_ATTR PS2dev::Transmitter::on_tick(gptimer_handle_t, const gptimer_alarm_event_data_t*, void* arg) {
+  auto* tx = static_cast<Transmitter*>(arg);
+  if (!tx->active) return false;  // finished, the task has not stopped the timer yet
+  // The timer keeps its fixed rhythm. If this interrupt was delayed, the next
+  // tick follows too soon: skip it, a longer clock phase is harmless but a
+  // shortened one is not.
+  const int64_t now = esp_timer_get_time();
+  if (now < tx->next_step_us) return false;
+  tx->next_step_us = now + tx->tick_us - tx->tick_us / 4;
+
+  const TxResult result = tx->frame.step(tx->bus);
+  if (result == TxResult::BUSY) return false;
+  tx->result = result;
+  tx->end_us = now;
+  tx->active = false;
+  BaseType_t woken = pdFALSE;
+  xSemaphoreGiveFromISR(tx->finished, &woken);
+  return woken == pdTRUE;
+}
+
+// The interrupt runs on the core that calls this.
+bool PS2dev::_begin_transmitter() {
+  void* memory = heap_caps_calloc(1, sizeof(Transmitter), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!memory) return false;
+  auto* tx = new (memory) Transmitter{};
+  tx->bus = {(uint32_t)_ps2clk, (uint32_t)_ps2data};
+  tx->finished = xSemaphoreCreateBinary();
+
+  gptimer_config_t config = {};
+  config.clk_src = GPTIMER_CLK_SRC_DEFAULT;
+  config.direction = GPTIMER_COUNT_UP;
+  config.resolution_hz = 1000000;
+  gptimer_event_callbacks_t callbacks = {};
+  callbacks.on_alarm = Transmitter::on_tick;
+  if (!tx->finished || gptimer_new_timer(&config, &tx->timer) != ESP_OK ||
+      gptimer_register_event_callbacks(tx->timer, &callbacks, tx) != ESP_OK || gptimer_enable(tx->timer) != ESP_OK) {
+    return false;
+  }
+
+  // The prebuilt Arduino libraries keep the driver's handler in IRAM but don't
+  // register the interrupt as such. Without this it would pause during flash
+  // writes (logging, saving settings) and the host would reject the byte.
+  intr_handle_t interrupt = nullptr;
+  if (gptimer_get_intr_handle(tx->timer, &interrupt) != ESP_OK || esp_intr_set_in_iram(interrupt, true) != ESP_OK) {
+    PS2DEV_LOGW("PS2dev: PS/2 output may stall during flash writes");
+  }
+  _tx = tx;
+  return true;
+}
 
 PS2dev::PS2dev(int clk, int data) {
   _ps2clk = clk;
@@ -30,6 +116,7 @@ void PS2dev::begin() {
   pinMode(_ps2data, OUTPUT_OPEN_DRAIN);
   gohi(_ps2clk);
   gohi(_ps2data);
+  if (!_begin_transmitter()) log_e("PS/2 transmitter on CLK pin %d could not be started", _ps2clk);
   _mutex_bus = xSemaphoreCreateMutex();
   _queue_packet = xQueueCreate(PACKET_QUEUE_LENGTH, sizeof(PS2Packet));
   xTaskCreateUniversal(_taskfn_process_host_request, "process_host_request", 4096, this, _config_task_priority, &_task_process_host_request,
@@ -44,11 +131,9 @@ void PS2dev::gohi(int pin) { gpio_set_level((gpio_num_t)pin, 1); }
 void PS2dev::golo(int pin) { gpio_set_level((gpio_num_t)pin, 0); }
 
 void PS2dev::ack() {
-  delayMicroseconds(_config_byte_interval_micros);
   write_blocking(0xFA, 20);
   _last_packet.len = 1;
   _last_packet.data[0] = 0xFA;
-  delayMicroseconds(_config_byte_interval_micros);
 }
 
 int PS2dev::write_blocking(unsigned char data, uint32_t max_wait_ms) {
@@ -65,48 +150,37 @@ void PS2dev::flush_packet_queue() {
 }
 
 int PS2dev::write(unsigned char data) {
-  const auto clk_half_period_micros = _config_clk_half_period_micros;
-  const auto clk_quater_period_micros = _config_clk_half_period_micros / 2;
+  if (!_tx || get_bus_state() != BusState::IDLE) return -1;
 
-  if (get_bus_state() != BusState::IDLE) {
-    return -1;
-  }
+  _tx->frame = {};
+  _tx->frame.bits = make_tx_frame(data);
+  _tx->tick_us = _config_clk_half_period_micros / 2;
+  // The interrupt waits for whatever is left of the gap to the previous byte.
+  _tx->next_step_us = _last_byte_end_us + _config_byte_interval_micros;
+  xSemaphoreTake(_tx->finished, 0);  // left over from a timeout
+  _tx->active = true;
 
-  // Frame, LSB first: start (0), 8 data bits, odd parity, stop (1).
-  unsigned char parity = 1;
-  for (unsigned char i = 0; i < 8; i++) parity ^= (data >> i) & 0x01;
-  const uint16_t frame = (uint16_t)(data << 1) | (uint16_t)(parity << 9) | (uint16_t)(1 << 10);
+  gptimer_alarm_config_t alarm = {};
+  alarm.alarm_count = _tx->tick_us;
+  alarm.reload_count = 0;
+  alarm.flags.auto_reload_on_alarm = true;
+  gptimer_set_raw_count(_tx->timer, 0);
+  gptimer_set_alarm_action(_tx->timer, &alarm);
+  gptimer_start(_tx->timer);
+  const bool finished = xSemaphoreTake(_tx->finished, pdMS_TO_TICKS(TX_TIMEOUT_MILLIS)) == pdTRUE;
+  gptimer_stop(_tx->timer);
 
-  portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-  taskENTER_CRITICAL(&mux);
-
-  for (unsigned char bit = 0; bit < 11; bit++) {
-    if (frame & (1u << bit)) {
-      gohi(_ps2data);
-    } else {
-      golo(_ps2data);
-    }
-    delayMicroseconds(clk_quater_period_micros);
-    // We released CLK a quarter period ago (or it was idle). If it reads low
-    // now, the host is holding it to inhibit us: it has thrown away the byte
-    // in progress, so stop and report the byte as not sent instead of
-    // clocking out the rest unseen.
-    if (gpio_get_level((gpio_num_t)_ps2clk) == 0) {
-      gohi(_ps2data);
-      taskEXIT_CRITICAL(&mux);
-      return -2;
-    }
-    // device sends on falling clock
-    golo(_ps2clk);
-    delayMicroseconds(clk_half_period_micros);
+  if (!finished) {
+    _tx->active = false;
+    delay(1);  // let an interrupt that is running on the other core finish
+    gohi(_ps2data);
     gohi(_ps2clk);
-    delayMicroseconds(clk_quater_period_micros);
+    return -2;
   }
-
-  _last_byte_end_us = esp_timer_get_time();
+  if (_tx->result == TxResult::NOT_IDLE) return -1;
+  if (_tx->result == TxResult::INHIBITED) return -2;
+  _last_byte_end_us = _tx->end_us;
   _last_byte = data;
-  taskEXIT_CRITICAL(&mux);
-
   return 0;
 }
 
@@ -176,6 +250,7 @@ int PS2dev::read(unsigned char* value, uint64_t timeout_ms) {
   gohi(_ps2data);
 
   taskEXIT_CRITICAL(&mux);
+  _last_byte_end_us = esp_timer_get_time();
 
   *value = data & 0x00FF;
 
@@ -275,26 +350,7 @@ void _taskfn_send_packet(void* arg) {
     bool discarded = is_obsolete(0);
     for (int i = 0; i < packet.len && !discarded; i++) {
       while (true) {
-        int wrote = -1;
-        if (ps2dev->get_bus_state() == PS2dev::BusState::IDLE) {
-          // The byte-interval wait is inside the same critical section as
-          // write()'s bit-bang (rather than a plain delayMicroseconds()
-          // before it) so the whole byte-send sequence is atomic and can't
-          // be preempted mid-wait — confirmed on hardware that an
-          // unprotected wait here could occasionally balloon to 100+ms if
-          // the task got swapped out during it, invisible to the retry
-          // count below since write() itself never saw the bus as busy.
-          portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-          taskENTER_CRITICAL(&mux);
-          // Only wait for whatever is left of the gap since the previous
-          // byte. The first byte of a packet usually follows a long idle
-          // period, so it no longer costs a full gap with interrupts masked.
-          const int64_t since_last_byte = esp_timer_get_time() - ps2dev->_last_byte_end_us;
-          const int64_t gap = ps2dev->get_byte_interval_micros();
-          if (since_last_byte < gap) delayMicroseconds((uint32_t)(gap - since_last_byte));
-          wrote = ps2dev->write(packet.data[i]);
-          taskEXIT_CRITICAL(&mux);
-        }
+        const int wrote = ps2dev->write(packet.data[i]);
         if (wrote == 0) break;
         if (discard_on_interrupt && wrote == -2) {
           discarded = true;

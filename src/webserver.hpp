@@ -2,28 +2,8 @@
 #include "ps2devices.h"
 #include "usbhost.h"
 #include "main.h"
+#include "web_page.h"
 
-
-String getDeviceTypeName(uint8_t cls, uint8_t subclass, uint8_t protocol) {
-    if (cls == 0x03) {
-        if (protocol == 0x01) return "HID Keyboard";
-        if (protocol == 0x02) return "HID Mouse";
-        if (subclass == 0x01) return "HID Boot Device";
-        return "HID Device";
-    }
-    if (cls == 0x08) return "Mass Storage";
-    if (cls == 0x02) return "Communications (CDC)";
-    if (cls == 0x09) return "USB Hub";
-    return "Class 0x" + String(cls, HEX);
-}
-
-String elapsedStr(unsigned long t) {
-    if (t == 0) return "never";
-    unsigned long sec = (millis() - t) / 1000;
-    if (sec < 60)  return String(sec) + "s ago";
-    if (sec < 3600) return String(sec / 60) + "m " + String(sec % 60) + "s ago";
-    return String(sec / 3600) + "h ago";
-}
 
 String postValue(AsyncWebServerRequest *request, const char *name, const String& fallback = "") {
     if (!request->hasParam(name, true)) return fallback;
@@ -82,9 +62,8 @@ void handleReboot(AsyncWebServerRequest *request) {
     ESP.restart();
 }
 
-// The input handlers below do not log: pmLogging writes every line to flash
-// synchronously, which stalls the whole chip for a moment on each click, key
-// or move sent from the page. The activity cards show the same information.
+// The input handlers below do not log: every line is written to flash, which
+// stalls code outside IRAM for a moment on each click, key or move. The activity cards show the same information.
 void handleKeyboardEvent(AsyncWebServerRequest *request) {
     String text = postValue(request, "text");
     if (text.length() > 0) {
@@ -238,7 +217,7 @@ void handleMouseSettings(AsyncWebServerRequest *request) {
     cmd.mouseTiming.byteIntervalMicros = byteInterval;
     ps2Enqueue(cmd);
 
-    pmLogging.LogLn("[WEB] Mouse settings speed=" + String(speedPercent) +
+    logAsync("[WEB] Mouse settings speed=" + String(speedPercent) +
                     "% clockHalf=" + String(clockHalf) +
                     "us byteInterval=" + String(byteInterval) + "us");
     if (!saved) {
@@ -253,402 +232,181 @@ void handleMouseTiming(AsyncWebServerRequest *request) {
 }
 
 void handleRoot(AsyncWebServerRequest *request) {
+    // Sent in small chunks directly from flash, without a copy in RAM.
+    request->send(200, "text/html", (const uint8_t *)WEB_PAGE, sizeof(WEB_PAGE) - 1);
+}
 
-    int sec = millis() / 1000;
-    int min = sec / 60;
-    int hr = min / 60;
+// Milliseconds since an event, or -1 if it has not happened yet (time 0).
+static int64_t eventAge(unsigned long time) {
+    return time == 0 ? -1 : (int64_t)(uint32_t)(millis() - time);
+}
 
-    // Query connected devices and interfaces
+static String toHex(const uint8_t *data, size_t length) {
+    static const char DIGITS[] = "0123456789ABCDEF";
+    String hex;
+    hex.reserve(length * 2);
+    for (size_t i = 0; i < length; i++) {
+        hex += DIGITS[data[i] >> 4];
+        hex += DIGITS[data[i] & 0x0F];
+    }
+    return hex;
+}
+
+static void addTimingStats(JsonObject target, const esp32_ps2dev::PS2TimingStats &stats) {
+    target["sent"] = stats.sent;
+    target["dropped"] = stats.dropped;
+    target["pending"] = stats.pending;
+    target["maxQueueUs"] = stats.max_queue_us;
+    target["maxTotalUs"] = stats.max_total_us;
+}
+
+static void addUsbDevices(JsonDocument &doc) {
     EspUsbHostDeviceInfo devices[ESP_USB_HOST_MAX_DEVICES];
-    size_t devCount = MyEspUsbHost.usb.getDevices(devices, ESP_USB_HOST_MAX_DEVICES);
-    bool anyConnected = devCount > 0;
-    bool anyHid = false;
-    bool hasKeyboard = false;
-    bool hasMouse = false;
+    const size_t devCount = MyEspUsbHost.usb.getDevices(devices, ESP_USB_HOST_MAX_DEVICES);
+    bool anyHid = false, hasKeyboard = false, hasMouse = false;
+
+    JsonArray interfaces = doc["interfaces"].to<JsonArray>();
     for (size_t d = 0; d < devCount; d++) {
         EspUsbHostInterfaceInfo intfs[ESP_USB_HOST_MAX_INTERFACES];
-        size_t n = MyEspUsbHost.usb.getInterfaces(devices[d].address, intfs, ESP_USB_HOST_MAX_INTERFACES);
+        const size_t n = MyEspUsbHost.usb.getInterfaces(devices[d].address, intfs, ESP_USB_HOST_MAX_INTERFACES);
         for (size_t i = 0; i < n; i++) {
-            if (intfs[i].interfaceClass == 0x03) {
-                anyHid = true;
-                if (intfs[i].interfaceProtocol == 0x01) hasKeyboard = true;
-                if (intfs[i].interfaceProtocol == 0x02) hasMouse = true;
-            }
+            JsonObject entry = interfaces.add<JsonObject>();
+            entry["number"] = intfs[i].number;
+            entry["cls"] = intfs[i].interfaceClass;
+            entry["sub"] = intfs[i].interfaceSubClass;
+            entry["proto"] = intfs[i].interfaceProtocol;
+            if (intfs[i].interfaceClass != 0x03) continue;
+            anyHid = true;
+            if (intfs[i].interfaceProtocol == 0x01) hasKeyboard = true;
+            if (intfs[i].interfaceProtocol == 0x02) hasMouse = true;
         }
     }
-    if (anyHid && !hasKeyboard && !hasMouse) { hasKeyboard = true; hasMouse = true; }
+    // HID without a boot protocol does not say what it is: show both cards.
+    const bool unknownHid = anyHid && !hasKeyboard && !hasMouse;
+    doc["connected"] = devCount > 0;
+    doc["hasKeyboard"] = hasKeyboard || unknownHid;
+    doc["hasMouse"] = hasMouse || unknownHid;
 
-    String html =
-        "<html><head>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'/>"
-        "<title>ESP32 PS/2 Adapter</title>"
-        "<style>"
-        ":root{--bg:#eef1f4;--panel:#fff;--line:#ccd4dd;--text:#1d2733;--muted:#667487;--accent:#184c9f;--accent2:#0b6f57;--danger:#9b1c1c}"
-        "*{box-sizing:border-box}"
-        "body{background:var(--bg);font-family:Arial,Helvetica,Sans-Serif;color:var(--text);margin:0;padding:18px;line-height:1.35}"
-        "body{max-width:1120px;margin-left:auto;margin-right:auto}"
-        "h1{font-size:1.55rem;margin:0 0 6px;color:#10233f}"
-        "h2{font-size:1.05rem;margin:22px 0 8px;color:#26384d;border-bottom:1px solid var(--line);padding-bottom:4px}"
-        ".topbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 14px;color:var(--muted)}"
-        ".card{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px;margin:8px 10px 8px 0;display:inline-block;min-width:280px;vertical-align:top;box-shadow:0 1px 2px rgba(20,30,45,.06)}"
-        ".wide{min-width:min(100%,420px);max-width:760px}"
-        ".controls{display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin:10px 0}"
-        "label{display:inline-block;font-size:.9rem;color:#344255;font-weight:bold}"
-        "input,select,textarea{box-sizing:border-box;border:1px solid #aeb8c4;border-radius:5px;padding:6px 7px;font:inherit;background:#fff;color:var(--text)}"
-        "textarea{width:100%;max-width:680px}"
-        "input.num{width:86px}"
-        "button{background:var(--accent);color:#fff;border:none;padding:7px 13px;border-radius:5px;cursor:pointer;font-size:1rem}"
-        "button:hover{background:#123d81}"
-        "button.reboot{background:var(--danger)}"
-        "button.reboot:hover{background:#7f1717}"
-        "table{border-collapse:collapse;margin:8px 0;background:#fff;box-shadow:0 1px 2px rgba(20,30,45,.04)}"
-        "th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;white-space:nowrap}"
-        "th{background:#dbe6f5;color:#10233f;font-weight:bold}"
-        ".none{color:var(--danger);font-weight:bold}"
-        ".ok{color:var(--accent2);font-weight:bold}"
-        ".hot{color:#b45a00;font-weight:bold}"
-        ".dim{color:var(--muted);font-size:.9rem;font-weight:normal}"
-        "a{color:var(--accent)}"
-        "#rawlog{overflow-x:auto;padding-bottom:4px}"
-        "@media(max-width:720px){body{padding:12px}.card{display:block;min-width:0;margin-right:0}.wide{min-width:0}table{font-size:.88rem}h1{font-size:1.3rem}}"
-        "</style>"
-        "</head><body>";
-    // The page grows to well over 10 KB. Reserving it once avoids dozens of
-    // reallocations (and the heap fragmentation they cause) on every refresh.
-    html.reserve(24000);
+    JsonObject device = doc["device"].to<JsonObject>();
+    device["vid"] = MyEspUsbHost.cachedVid;
+    device["pid"] = MyEspUsbHost.cachedPid;
+    // String: copies the text, which a disconnect may clear at any time.
+    device["product"] = String(MyEspUsbHost.cachedProduct);
+    device["manufacturer"] = String(MyEspUsbHost.cachedManufacturer);
+}
 
-    html += "<h1>ESP32 PS/2 Adapter &mdash; " + String(WiFi.getHostname()) + "</h1>";
-    html += "<div class='topbar'><span>Uptime: " + String(hr) + "h " + String(min % 60) + "m " + String(sec % 60) + "s</span>"
-            "<a href='/config/'>Config</a>"
-            "<form style='display:inline' method='POST' action='/reboot'"
-            " onsubmit=\"return confirm('Reboot device?')\">"
-            "<button class='reboot' type='submit'>Reboot</button></form></div>";
+static void addSettings(JsonDocument &doc) {
+    doc["layout"] = PS2Devices.GetTextLayout() == esp32_ps2dev::TextLayout::DE ? "de" : "us";
+    JsonObject settings = doc["settings"].to<JsonObject>();
+    settings["speed"] = MyEspUsbHost.GetMouseSpeedPercent();
+    settings["clock"] = PS2Devices.GetMouseClockHalfPeriodMicros();
+    settings["gap"] = PS2Devices.GetMouseByteIntervalMicros();
 
-    // ── Device info ──────────────────────────────────────────────────────────
-    html += "<h2>USB Device</h2>";
-    if (!anyConnected) {
-        html += "<div class='card'><span class='none'>No USB device connected</span></div>";
-    } else {
-        html += "<div class='card'>";
+    const auto curve = MyEspUsbHost.GetMouseCurve();
+    JsonObject curveJson = doc["curve"].to<JsonObject>();
+    curveJson["enabled"] = curve.enabled;
+    JsonArray gain = curveJson["gain"].to<JsonArray>();
+    for (float value : curve.gain) gain.add(value);
+}
 
-        // VID / PID / name
-        if (MyEspUsbHost.cachedVid != 0) {
-            char vidpid[24];
-            snprintf(vidpid, sizeof(vidpid), "0x%04X / 0x%04X", MyEspUsbHost.cachedVid, MyEspUsbHost.cachedPid);
-            html += "<b>" + String(vidpid) + "</b><br>";
-        }
-        if (MyEspUsbHost.cachedProduct[0] != '\0') {
-            html += String(MyEspUsbHost.cachedProduct);
-            if (MyEspUsbHost.cachedManufacturer[0] != '\0')
-                html += " <span class='dim'>by " + String(MyEspUsbHost.cachedManufacturer) + "</span>";
-            html += "<br>";
-        }
-        html += "</div>";
+static void addActivity(JsonDocument &doc) {
+    const auto &lastKey = MyEspUsbHost.lastKey;
+    JsonObject key = doc["key"].to<JsonObject>();
+    key["age"] = eventAge(lastKey.time);
+    key["code"] = (uint8_t)lastKey.keycode;
+    key["total"] = (uint32_t)lastKey.totalPresses;
 
-        // Interface table
-        html += "<table><tr><th>Interface</th><th>Type</th><th>Class</th><th>Subclass</th><th>Protocol</th></tr>";
-        for (size_t d = 0; d < devCount; d++) {
-            EspUsbHostInterfaceInfo intfs[ESP_USB_HOST_MAX_INTERFACES];
-            size_t n = MyEspUsbHost.usb.getInterfaces(devices[d].address, intfs, ESP_USB_HOST_MAX_INTERFACES);
-            for (size_t i = 0; i < n; i++) {
-                html += "<tr><td>" + String(intfs[i].number) + "</td>";
-                html += "<td><b>" + getDeviceTypeName(intfs[i].interfaceClass, intfs[i].interfaceSubClass, intfs[i].interfaceProtocol) + "</b></td>";
-                html += "<td>0x" + String(intfs[i].interfaceClass, HEX) + "</td>";
-                html += "<td>0x" + String(intfs[i].interfaceSubClass, HEX) + "</td>";
-                html += "<td>0x" + String(intfs[i].interfaceProtocol, HEX) + "</td></tr>";
-            }
-        }
-        html += "</table>";
+    const auto &lastMove = MyEspUsbHost.lastMouseMove;
+    JsonObject move = doc["move"].to<JsonObject>();
+    move["age"] = eventAge(lastMove.time);
+    move["x"] = (int16_t)lastMove.x;
+    move["y"] = (int16_t)lastMove.y;
+    move["wheel"] = (int16_t)lastMove.wheel;
+    move["ps2X"] = (int16_t)lastMove.ps2X;
+    move["ps2Y"] = (int16_t)lastMove.ps2Y;
+    move["totalX"] = (int32_t)lastMove.totalX;
+    move["totalY"] = (int32_t)lastMove.totalY;
+    move["totalPs2X"] = (int32_t)lastMove.totalPs2X;
+    move["totalPs2Y"] = (int32_t)lastMove.totalPs2Y;
+    move["totalWheel"] = (int32_t)lastMove.totalWheel;
+    move["count"] = (uint32_t)lastMove.totalMoves;
+
+    const auto &lastButton = MyEspUsbHost.lastMouseButton;
+    JsonObject button = doc["button"].to<JsonObject>();
+    button["age"] = eventAge(lastButton.time);
+    button["text"] = String(lastButton.description);
+    button["clicks"] = (uint32_t)lastButton.totalClicks;
+    button["interval"] = (uint32_t)lastButton.lastClickIntervalMs;
+    button["doubleAge"] = eventAge(lastButton.lastDoubleClickTime);
+    button["doubleText"] = String(lastButton.doubleClickDescription);
+    button["doubles"] = (uint32_t)lastButton.totalDoubleClicks;
+}
+
+static void addPs2State(JsonDocument &doc) {
+    addTimingStats(doc["timing"]["keyboard"].to<JsonObject>(), PS2Devices.GetKeyboardTimingStats());
+    addTimingStats(doc["timing"]["mouse"].to<JsonObject>(), PS2Devices.GetMouseTimingStats());
+
+    JsonObject ps2 = doc["ps2"].to<JsonObject>();
+    ps2["rate"] = PS2Devices.GetMouseSampleRate();
+    ps2["interval"] = PS2Devices.GetMouseReportIntervalMs();
+    ps2["clickMs"] = PS2Devices.GetMouseClickPressMillis();
+    ps2["doubleGapMs"] = PS2Devices.GetMouseDoubleClickGapMillis();
+    ps2["resolution"] = PS2Devices.GetMouseResolutionCode();
+    ps2["scale"] = PS2Devices.GetMouseScaleCode();
+    ps2["mode"] = PS2Devices.GetMouseModeCode();
+    ps2["reporting"] = PS2Devices.IsMouseDataReportingEnabled();
+    ps2["id"] = PS2Devices.GetMouseDeviceId();
+}
+
+static void addDescriptor(JsonDocument &doc, bool withData) {
+    const auto &hidDesc = MyEspUsbHost.hidDesc;
+    JsonObject descriptor = doc["descriptor"].to<JsonObject>();
+    // Read before the data: if it changes meanwhile, the page asks again.
+    descriptor["revision"] = (uint32_t)hidDesc.revision;
+    descriptor["valid"] = hidDesc.valid;
+    descriptor["iface"] = hidDesc.interfaceNumber;
+    descriptor["sub"] = hidDesc.subClass;
+    descriptor["proto"] = hidDesc.protocol;
+    descriptor["length"] = hidDesc.length;
+    if (withData) descriptor["hex"] = toHex(hidDesc.data, hidDesc.length);
+}
+
+static void addRawReports(JsonDocument &doc) {
+    const uint8_t size = MyEspUsbHostClass::MOUSE_RAW_LOG_SIZE;
+    const uint8_t head = MyEspUsbHost.mouseRawHead;
+    JsonArray raw = doc["raw"].to<JsonArray>();
+    for (uint8_t i = 0; i < size; i++) {  // newest first
+        const auto entry = MyEspUsbHost.mouseRawLog[(head + size - 1 - i) % size];
+        if (entry.time == 0) continue;
+        JsonObject row = raw.add<JsonObject>();
+        row["age"] = eventAge(entry.time);
+        row["length"] = entry.rawLen;
+        row["data"] = toHex(entry.rawData, entry.rawLen);
+        row["x"] = entry.libX;
+        row["y"] = entry.libY;
+        row["wheel"] = entry.libWheel;
+        row["buttons"] = entry.libButtons;
+        row["decoded"] = entry.decodedButtons;
     }
+}
 
-    // PS/2 output controls
-    html += "<h2>Send to PS/2 Ports</h2>";
-    const bool germanLayout = PS2Devices.GetTextLayout() == esp32_ps2dev::TextLayout::DE;
-    html += "<div class='card wide'><b>Keyboard</b><br>"
-            "<form class='controls' method='POST' action='/ps2/keyboard/settings'>"
-            "<label>Keyboard layout set on the PC<br><select name='layout'>"
-            "<option value='us'" + String(germanLayout ? "" : " selected") + ">US</option>"
-            "<option value='de'" + String(germanLayout ? " selected" : "") + ">German</option>"
-            "</select></label><button type='submit'>Save</button></form>";
-    html += "<form method='POST' action='/ps2/keyboard'>"
-            "<label style='width:100%'>Text<br><textarea name='text' rows='3' maxlength='240' required></textarea></label><br>"
-            "<button type='submit'>Type Text</button>"
-            "</form>"
-            "<form class='controls' method='POST' action='/ps2/keyboard'>"
-            "<label>Key<br><select name='key'>"
-            "<option value='40'>Enter</option>"
-            "<option value='41'>Escape</option>"
-            "<option value='42'>Backspace</option>"
-            "<option value='43'>Tab</option>"
-            "<option value='44'>Space</option>"
-            "<option value='57'>Caps Lock</option>"
-            "<option value='82'>Arrow Up</option>"
-            "<option value='81'>Arrow Down</option>"
-            "<option value='80'>Arrow Left</option>"
-            "<option value='79'>Arrow Right</option>"
-            "<option value='73'>Insert</option>"
-            "<option value='76'>Delete</option>"
-            "<option value='74'>Home</option>"
-            "<option value='77'>End</option>"
-            "<option value='75'>Page Up</option>"
-            "<option value='78'>Page Down</option>"
-            "<option value='58'>F1</option><option value='59'>F2</option>"
-            "<option value='60'>F3</option><option value='61'>F4</option>"
-            "<option value='62'>F5</option><option value='63'>F6</option>"
-            "<option value='64'>F7</option><option value='65'>F8</option>"
-            "<option value='66'>F9</option><option value='67'>F10</option>"
-            "<option value='68'>F11</option><option value='69'>F12</option>"
-            "<option value='224'>Left Ctrl</option>"
-            "<option value='225'>Left Shift</option>"
-            "<option value='226'>Left Alt</option>"
-            "<option value='228'>Right Ctrl</option>"
-            "<option value='229'>Right Shift</option>"
-            "<option value='230'>Right Alt</option>"
-            "</select></label>"
-            "<label>Action<br><select name='action'>"
-            "<option value='tap'>Tap</option>"
-            "<option value='down'>Down</option>"
-            "<option value='up'>Up</option>"
-            "</select></label>"
-            "<button type='submit'>Send Key</button>"
-            "</form></div>";
+// Everything the page shows. Rarely needed parts only on request:
+// ?descriptor=1 adds the HID descriptor bytes, ?raw=1 the last raw reports.
+void handleStatus(AsyncWebServerRequest *request) {
+    JsonDocument doc;
+    doc["host"] = String(WiFi.getHostname());
+    doc["uptime"] = millis();
+    addUsbDevices(doc);
+    addSettings(doc);
+    addActivity(doc);
+    addPs2State(doc);
+    addDescriptor(doc, request->hasParam("descriptor"));
+    if (request->hasParam("raw")) addRawReports(doc);
 
-    html += "<div class='card wide'><b>Mouse</b><br>"
-            "<form class='controls' method='POST' action='/ps2/mouse'>"
-            "<input type='hidden' name='event' value='move'>"
-            "<label>X<br><input class='num' type='number' name='dx' min='-500' max='500' value='0'></label>"
-            "<label>Y<br><input class='num' type='number' name='dy' min='-500' max='500' value='0'></label>"
-            "<label>Wheel<br><input class='num' type='number' name='wheel' min='-20' max='20' value='0'></label>"
-            "<button type='submit'>Move</button>"
-            "</form>"
-            "<div class='controls'>"
-            "<form method='POST' action='/ps2/mouse'><input type='hidden' name='event' value='move'><input type='hidden' name='dx' value='0'><input type='hidden' name='dy' value='25'><input type='hidden' name='wheel' value='0'><button type='submit'>Up</button></form>"
-            "<form method='POST' action='/ps2/mouse'><input type='hidden' name='event' value='move'><input type='hidden' name='dx' value='-25'><input type='hidden' name='dy' value='0'><input type='hidden' name='wheel' value='0'><button type='submit'>Left</button></form>"
-            "<form method='POST' action='/ps2/mouse'><input type='hidden' name='event' value='move'><input type='hidden' name='dx' value='25'><input type='hidden' name='dy' value='0'><input type='hidden' name='wheel' value='0'><button type='submit'>Right</button></form>"
-            "<form method='POST' action='/ps2/mouse'><input type='hidden' name='event' value='move'><input type='hidden' name='dx' value='0'><input type='hidden' name='dy' value='-25'><input type='hidden' name='wheel' value='0'><button type='submit'>Down</button></form>"
-            "</div>"
-            "<form class='controls' method='POST' action='/ps2/mouse'>"
-            "<input type='hidden' name='event' value='button'>"
-            "<label>Button<br><select name='button'>"
-            "<option value='left'>Left</option>"
-            "<option value='right'>Right</option>"
-            "<option value='middle'>Middle</option>"
-            "</select></label>"
-            "<label>Action<br><select name='action'>"
-            "<option value='click'>Click</option>"
-            "<option value='doubleclick'>Double Click</option>"
-            "<option value='down'>Down</option>"
-            "<option value='up'>Up</option>"
-            "</select></label>"
-            "<button type='submit'>Send Button</button>"
-            "</form></div>";
-
-    html += "<h2>Mouse Settings</h2>";
-    html += "<div class='card wide'><b>PS/2 Mouse Calibration</b><br>";
-    html += "<span class='dim'>Current speed: " + String(MyEspUsbHost.GetMouseSpeedPercent()) +
-            "% &nbsp; clock half: " + String(PS2Devices.GetMouseClockHalfPeriodMicros()) +
-            " us &nbsp; byte gap: " + String(PS2Devices.GetMouseByteIntervalMicros()) + " us</span><br>";
-    html += "<form class='controls' method='POST' action='/ps2/mouse/settings'>"
-            "<label>Speed %<br><input class='num' type='number' name='speedPercent' min='25' max='200' value='" +
-            String(MyEspUsbHost.GetMouseSpeedPercent()) + "'></label>"
-            "<label>Clock half us<br><input class='num' type='number' name='clockHalf' min='30' max='80' value='" +
-            String(PS2Devices.GetMouseClockHalfPeriodMicros()) + "'></label>"
-            "<label>Byte gap us<br><input class='num' type='number' name='byteInterval' min='50' max='2000' value='" +
-            String(PS2Devices.GetMouseByteIntervalMicros()) + "'></label>"
-            "<button type='submit'>Save</button>"
-            "</form>"
-            "</div>";
-
-    html += mouseCurveEditor();
-
-    // Activity
-    if (anyConnected) {
-        html += "<h2>Activity</h2>";
-
-        if (hasKeyboard) {
-            html += "<div class='card'><b>Keyboard</b><br>";
-            if (MyEspUsbHost.lastKey.time == 0) {
-                html += "<span class='none'>No key press yet</span>";
-            } else {
-                html += "Last key: <span class='ok'>keycode " + String(MyEspUsbHost.lastKey.keycode) + "</span>";
-                html += " <span class='dim'>&mdash; " + elapsedStr(MyEspUsbHost.lastKey.time) + "</span><br>";
-                html += "<span class='dim'>Total presses: " + String(MyEspUsbHost.lastKey.totalPresses) + "</span>";
-            }
-            html += "</div>";
-        }
-
-        // Read RAM counters only; never log from the timing-sensitive tasks.
-        html += "<div class='card'><b>PS/2 timing since boot</b><br>";
-        auto appendTiming = [&](const char *name, const esp32_ps2dev::PS2TimingStats &stats) {
-            html += String(name) + ": sent " + String(stats.sent) +
-                    ", dropped " + String(stats.dropped) +
-                    ", queued " + String(stats.pending) +
-                    ", max queue " + String((double)stats.max_queue_us / 1000.0, 2) +
-                    " ms, max enqueue-to-send " + String((double)stats.max_total_us / 1000.0, 2) + " ms<br>";
-        };
-        appendTiming("Keyboard", PS2Devices.GetKeyboardTimingStats());
-        appendTiming("Mouse", PS2Devices.GetMouseTimingStats());
-        html += "<span class='dim'>Queue excludes the packet currently sending. Times start at PS/2 enqueue; USB and mouse sampling latency are excluded. Total time is recorded after transmission.</span></div>";
-
-        if (hasMouse) {
-            html += "<div class='card'><b>Mouse</b><br>";
-            uint8_t sampleRate = PS2Devices.GetMouseSampleRate();
-            if (sampleRate) {
-                html += "<span class='dim'>PS/2 sample rate: " + String(sampleRate) +
-                        " Hz (" + String(PS2Devices.GetMouseReportIntervalMs()) + " ms)</span><br>";
-            }
-            html += "<span class='dim'>PS/2 click timing: down " +
-                    String(PS2Devices.GetMouseClickPressMillis()) +
-                    " ms, double gap " +
-                    String(PS2Devices.GetMouseDoubleClickGapMillis()) + " ms</span><br>";
-            html += "<span class='dim'>PS/2 resolution: " + String(1 << PS2Devices.GetMouseResolutionCode()) +
-                    " count/mm";
-            html += " &nbsp; scaling: " + String(PS2Devices.GetMouseScaleCode() ? "2:1" : "1:1");
-            html += " &nbsp; mode: " + String(PS2Devices.GetMouseModeCode() == 0 ? "remote" :
-                                             (PS2Devices.GetMouseModeCode() == 1 ? "stream" : "wrap"));
-            html += " &nbsp; reporting: " + String(PS2Devices.IsMouseDataReportingEnabled() ? "on" : "off") +
-                    "</span><br>";
-            html += "<span class='dim'>Adapter speed: " + String(MyEspUsbHost.GetMouseSpeedPercent()) + "%</span><br>";
-
-            // Movement
-            const uint8_t mouseId = PS2Devices.GetMouseDeviceId();
-            html += "<span class='dim'>PS/2 device ID: " + String(mouseId) +
-                    " &mdash; wheel mode: " + String(mouseId ? "enabled" : "not negotiated") + "</span><br>";
-            html += "<span class='dim'>USB decoded wheel total (signed): " +
-                    String(MyEspUsbHost.lastMouseMove.totalWheel) + "</span><br>";
-            if (MyEspUsbHost.lastMouseMove.time == 0) {
-                html += "<span class='none'>No movement yet</span><br>";
-            } else {
-                html += "Move: <span class='ok'>dx=" + String(MyEspUsbHost.lastMouseMove.x) +
-                        " dy=" + String(MyEspUsbHost.lastMouseMove.y);
-                if (MyEspUsbHost.lastMouseMove.wheel != 0)
-                    html += " wheel=" + String(MyEspUsbHost.lastMouseMove.wheel);
-                html += "</span>";
-                html += " <span class='dim'>&mdash; " + elapsedStr(MyEspUsbHost.lastMouseMove.time) + "</span><br>";
-                html += "<span class='dim'>PS/2 sent: dx=" + String(MyEspUsbHost.lastMouseMove.ps2X) +
-                        " dy=" + String(MyEspUsbHost.lastMouseMove.ps2Y) + "</span><br>";
-                html += "<span class='dim'>Cumulative: dx=" + String(MyEspUsbHost.lastMouseMove.totalX) +
-                        " dy=" + String(MyEspUsbHost.lastMouseMove.totalY);
-                if (MyEspUsbHost.lastMouseMove.totalWheel != 0)
-                    html += " wheel=" + String(MyEspUsbHost.lastMouseMove.totalWheel);
-                html += "</span><br>";
-                html += "<span class='dim'>PS/2 cumulative: dx=" + String(MyEspUsbHost.lastMouseMove.totalPs2X) +
-                        " dy=" + String(MyEspUsbHost.lastMouseMove.totalPs2Y) + "</span><br>";
-                html += "<span class='dim'>Total moves: " + String(MyEspUsbHost.lastMouseMove.totalMoves) + "</span><br>";
-            }
-
-            // Buttons
-            if (MyEspUsbHost.lastMouseButton.time == 0) {
-                html += "<span class='none'>No button event yet</span><br>";
-            } else {
-                html += "Button: <span class='ok'>" + String(MyEspUsbHost.lastMouseButton.description) + "</span>";
-                html += " <span class='dim'>&mdash; " + elapsedStr(MyEspUsbHost.lastMouseButton.time) + "</span><br>";
-                html += "<span class='dim'>Total clicks: " + String(MyEspUsbHost.lastMouseButton.totalClicks) + "</span><br>";
-                if (MyEspUsbHost.lastMouseButton.lastClickIntervalMs != 0) {
-                    html += "<span class='dim'>Last same-button click interval: " +
-                            String(MyEspUsbHost.lastMouseButton.lastClickIntervalMs) +
-                            " ms</span><br>";
-                }
-            }
-            if (MyEspUsbHost.lastMouseButton.lastDoubleClickTime == 0) {
-                html += "<span class='none'>No double-click yet</span>";
-            } else {
-                unsigned long doubleClickAge = millis() - MyEspUsbHost.lastMouseButton.lastDoubleClickTime;
-                html += "Double-click: <span class='" + String(doubleClickAge < 3000 ? "hot" : "ok") + "'>" +
-                        String(MyEspUsbHost.lastMouseButton.doubleClickDescription) + "</span>";
-                html += " <span class='dim'>&mdash; " +
-                        elapsedStr(MyEspUsbHost.lastMouseButton.lastDoubleClickTime) +
-                        ", interval " +
-                        String(MyEspUsbHost.lastMouseButton.lastClickIntervalMs) +
-                        " ms, total " +
-                        String(MyEspUsbHost.lastMouseButton.totalDoubleClicks) +
-                        "</span>";
-            }
-
-            html += "</div>";
-        }
-    }
-
-    // ── HID descriptor ───────────────────────────────────────────────────────
-    html += "<h2>USB HID Descriptor</h2>";
-    if (MyEspUsbHost.hidDesc.valid) {
-        html += "<p style='margin:4px 0'><b>Interface:</b> " +
-                String(MyEspUsbHost.hidDesc.interfaceNumber) +
-                " &nbsp; <b>SubClass:</b> 0x" ;
-        { char b[3]; snprintf(b,sizeof(b),"%02X",MyEspUsbHost.hidDesc.subClass); html+=b; }
-        html += " &nbsp; <b>Protocol:</b> 0x";
-        { char b[3]; snprintf(b,sizeof(b),"%02X",MyEspUsbHost.hidDesc.protocol); html+=b; }
-        html += " &nbsp; <b>Len:</b> " + String(MyEspUsbHost.hidDesc.length) + "</p>";
-        html += "<textarea readonly rows='4' style='width:100%;font-family:monospace;font-size:0.85em'>";
-        for (uint16_t i = 0; i < MyEspUsbHost.hidDesc.length; i++) {
-            if (i && (i % 16 == 0)) html += "\n";
-            else if (i) html += " ";
-            char b[3]; snprintf(b,sizeof(b),"%02X",MyEspUsbHost.hidDesc.data[i]); html+=b;
-        }
-        html += "</textarea>"
-                "<p style='font-size:0.8em;color:#666'>Paste the hex bytes into "
-                "<a href='https://eleccelerator.com/usbdescreqparser/' target='_blank'>"
-                "eleccelerator.com/usbdescreqparser</a> to decode field layout.</p>";
-    } else {
-        html += "<p><i>No device connected (or descriptor not yet received).</i></p>";
-    }
-
-    // ── Raw USB mouse log ─────────────────────────────────────────────────────
-    html += "<h2>USB Mouse Raw Data"
-            " <label style='font-size:0.85em;font-weight:normal;margin-left:8px'>"
-            "<input type='checkbox' id='rawChk' onchange=\""
-            "localStorage.setItem('rawLog',this.checked);"
-            "document.getElementById('rawlog').style.display=this.checked?'block':'none';"
-            "\"> Show raw reports</label></h2>"
-            "<div id='rawlog' style='display:none'>";
-
-    // Build the table (newest entry first)
-    html += "<table><tr><th>Age</th><th>rawLen</th><th>rawData</th>"
-            "<th>rptLen</th><th>rptData</th>"
-            "<th>lib&nbsp;x</th><th>lib&nbsp;y</th><th>lib&nbsp;w</th><th>lib&nbsp;btn</th><th>decoded&nbsp;btn</th></tr>";
-
-    uint8_t head = MyEspUsbHost.mouseRawHead;
-    for (uint8_t i = 0; i < MyEspUsbHostClass::MOUSE_RAW_LOG_SIZE; i++) {
-        // Walk backwards from the slot before head (most recent first)
-        uint8_t idx = (head + MyEspUsbHostClass::MOUSE_RAW_LOG_SIZE - 1 - i)
-                      % MyEspUsbHostClass::MOUSE_RAW_LOG_SIZE;
-        const auto &e = MyEspUsbHost.mouseRawLog[idx];
-        if (e.time == 0) continue;
-
-        html += "<tr><td>" + elapsedStr(e.time) + "</td>";
-        html += "<td>" + String(e.rawLen) + "</td><td>";
-        for (uint8_t b = 0; b < e.rawLen; b++) {
-            if (b) html += " ";
-            char buf[3]; snprintf(buf, sizeof(buf), "%02X", e.rawData[b]);
-            html += buf;
-        }
-        html += "</td><td>" + String(e.rptLen) + "</td><td>";
-        for (uint8_t b = 0; b < e.rptLen; b++) {
-            if (b) html += " ";
-            char buf[3]; snprintf(buf, sizeof(buf), "%02X", e.rptData[b]);
-            html += buf;
-        }
-        html += "</td>";
-        html += "<td>" + String(e.libX)  + "</td>";
-        html += "<td>" + String(e.libY)  + "</td>";
-        html += "<td>" + String(e.libWheel) + "</td>";
-        char btnbuf[5]; snprintf(btnbuf, sizeof(btnbuf), "0x%02X", e.libButtons);
-        html += "<td>" + String(btnbuf) + "</td>";
-        char decodedBtnBuf[5]; snprintf(decodedBtnBuf, sizeof(decodedBtnBuf), "0x%02X", e.decodedButtons);
-        html += "<td>" + String(decodedBtnBuf) + "</td></tr>";
-    }
-    html += "</table></div>";
-
-    html += "<script>"
-            "setTimeout(()=>{if(!document.querySelector('input:focus,textarea:focus,select:focus'))location.reload();},3000);"
-            // Restore checkbox + visibility from localStorage on every load
-            "(function(){"
-            "var v=localStorage.getItem('rawLog')==='true';"
-            "var cb=document.getElementById('rawChk');"
-            "cb.checked=v;"
-            "document.getElementById('rawlog').style.display=v?'block':'none';"
-            "})();"
-            "</script>";
-    html += "</body></html>";
-    request->send(200, "text/html", html);
+    String json;
+    json.reserve(measureJson(doc) + 1);
+    serializeJson(doc, json);
+    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", json);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
 }

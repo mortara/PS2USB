@@ -38,7 +38,6 @@ void PS2Mouse::begin(bool restore_internal_state) {
   if (!restore_internal_state) {
     xSemaphoreTake(_mutex_bus, portMAX_DELAY);
     write(0xAA);
-    delayMicroseconds(_config_byte_interval_micros);
     write(0x00);
     xSemaphoreGive(_mutex_bus);
   } else {
@@ -86,9 +85,7 @@ int PS2Mouse::_handle_host_command(uint8_t host_cmd) {
       ack();
       // the while loop lets us wait for the host to be ready
       while (write(0xAA) != 0) delay(1);
-      delayMicroseconds(_config_byte_interval_micros);
       while (write(0x00) != 0) delay(1);
-      delayMicroseconds(_config_byte_interval_micros);
       _has_wheel = false;
       _has_4th_and_5th_buttons = false;
       _last_sample_rate[0] = _last_sample_rate[1] = _last_sample_rate[2] = 0;
@@ -107,10 +104,8 @@ int PS2Mouse::_handle_host_command(uint8_t host_cmd) {
       {
         const PS2Packet last = _last_packet;
         for (uint8_t i = 0; i < last.len; i++) {
-          delayMicroseconds(_config_byte_interval_micros);
           write_blocking(last.data[i]);
         }
-        delayMicroseconds(_config_byte_interval_micros);
       }
       break;
     case Command::SET_DEFAULTS:  // set defaults
@@ -178,7 +173,6 @@ int PS2Mouse::_handle_host_command(uint8_t host_cmd) {
         _has_wheel = id != 0;
         _has_4th_and_5th_buttons = id == 4;
         write_blocking(id);
-        delayMicroseconds(_config_byte_interval_micros);
         if (id != current) _save_internal_state_to_nvs();
       }
       reset_counter();

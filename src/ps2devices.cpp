@@ -1,5 +1,6 @@
 #include "ps2devices.h"
 #include "pmCommonLib.hpp"
+#include "async_log.h"
 
 static const uint16_t DEFAULT_MOUSE_CLK_HALF_MICROS = 50;
 static const uint16_t DEFAULT_MOUSE_BYTE_INTERVAL_MICROS = 500;
@@ -25,10 +26,11 @@ PS2DevicesClass::~PS2DevicesClass()
 // red herring: the actual cause was pmLogging.LogLn() synchronously writing
 // to flash on every keystroke log call, blocking the USB report-processing
 // callback itself. Fixed by removing that per-keystroke logging (usbhost.cpp)
-// rather than by scheduling changes. This core split is kept anyway since
-// it's still a reasonable, low-risk way to keep PS2dev's interrupt-disabling
-// bit-bang critical sections off EspUsbHost's core, and testing found no
-// downside from it once the real cause was fixed.
+// rather than by scheduling changes. The tasks stay on core 0; they mostly
+// sleep, because a timer interrupt clocks the bytes out (PS2dev::write()). That
+// interrupt runs on the core that calls InitKeyboard()/InitMouse(): core 1,
+// away from the WiFi interrupts. Only bytes *from* the host, i.e. commands, are
+// still read with interrupts disabled (about 1 ms each, on core 0).
 static const BaseType_t PS2DEV_TASK_CORE = 0;
 static const UBaseType_t PS2DEV_TASK_PRIORITY = 10;
 
@@ -73,7 +75,7 @@ void PS2DevicesClass::Type(const char *text)
     if (!_keyboard) return;
     size_t skipped = _keyboard->type(text, _textLayout);
     if (skipped > 0) {
-        pmLogging.LogLn("[PS2] " + String(skipped) + " character(s) not typed: no key for them in the selected layout");
+        logAsync("[PS2] " + String(skipped) + " character(s) not typed: no key for them in the selected layout");
     }
 }
 

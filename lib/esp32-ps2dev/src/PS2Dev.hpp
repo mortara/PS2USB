@@ -61,6 +61,9 @@ class PS2dev {
   void begin();
   // Returns 0 on success, -1 if the bus was not idle (nothing sent), -2 if the
   // host inhibited the bus mid-byte (the byte was NOT received by the host).
+  // Blocks the calling task, but not the CPU: a timer interrupt clocks the byte
+  // out. Keeps the configured interval to the previous byte by itself.
+  // The caller must hold the bus mutex.
   int write(unsigned char data);
   // Retries write() once per millisecond until it succeeds or max_wait_ms passed.
   int write_blocking(unsigned char data, uint32_t max_wait_ms = 50);
@@ -91,8 +94,12 @@ class PS2dev {
   volatile uint32_t _flush_seq = 0;
   // Last byte the host completely received, whoever sent it.
   volatile uint8_t _last_byte = 0;
-  // esp_timer time at which write() last finished a byte.
-  volatile int64_t _last_byte_end_us = 0;
+  // esp_timer time at which the last byte in either direction ended.
+  int64_t _last_byte_end_us = 0;
+  // Timer interrupt side of write(), see PS2Dev.cpp.
+  struct Transmitter;
+  Transmitter* _tx = nullptr;
+  bool _begin_transmitter();
   // Last thing sent to the host, repeated on a Resend (0xFE) request.
   PS2Packet _last_packet;
   portMUX_TYPE _mutex_stats = portMUX_INITIALIZER_UNLOCKED;

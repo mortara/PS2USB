@@ -81,6 +81,7 @@ public:
 
     // HID report descriptor captured once on device connect
     struct HidDescInfo {
+        volatile uint32_t revision = 0;  // changes with every update
         uint8_t  address = 0;
         bool     isMouse = false;
         uint8_t  interfaceNumber = 0;

@@ -1,6 +1,7 @@
 #include "usbhost.h"
 #include "ps2devices.h"
 #include "pmCommonLib.hpp"
+#include "async_log.h"
 
 using DeviceInputState = MyEspUsbHostClass::DeviceInputState;
 
@@ -370,11 +371,10 @@ static bool containsKey(const uint8_t *keys, uint8_t key) {
 
 // Diff a boot-protocol 6-key array against the previous one of this device.
 //
-// Keys are deliberately not logged: pmLogging.LogLn() synchronously writes to a
-// LittleFS log file on every call regardless of its towebserial/toserial flags,
-// and flash writes are slow and highly variable — up to several hundred ms,
-// confirmed on hardware. Per-keystroke logging was the actual cause of severe,
-// erratic typing lag. MyEspUsbHost.lastKey gives lightweight visibility instead.
+// Keys are deliberately not logged: every line ends up in a flash file, and what
+// is typed does not belong there. When logging still ran synchronously in this
+// callback, that also caused severe, erratic typing lag (flash writes take up to
+// several hundred ms). MyEspUsbHost.lastKey gives lightweight visibility.
 static void forwardKeys(DeviceInputState &dev, const uint8_t *keys) {
     // Slots below 4 are empty or error codes; slots >=0xE0 are a modifier's own
     // keycode echoed into the array (handled via the bitmask), not a regular key.
@@ -612,7 +612,7 @@ void MyEspUsbHostClass::LoadMouseSettings()
     if (mouseByteIntervalMicros < 50 || mouseByteIntervalMicros > 2000) mouseByteIntervalMicros = PS2Devices.GetMouseByteIntervalMicros();
 
     PS2Devices.SetMouseTiming(mouseClockHalfMicros, mouseByteIntervalMicros);
-    pmLogging.LogLn("[USB] Mouse settings loaded: speed=" + String(mouseSpeedPercent) +
+    logAsync("[USB] Mouse settings loaded: speed=" + String(mouseSpeedPercent) +
                     "% clockHalf=" + String(mouseClockHalfMicros) +
                     "us byteInterval=" + String(mouseByteIntervalMicros) + "us");
 }
@@ -628,12 +628,12 @@ bool MyEspUsbHostClass::SaveMouseSettings()
     data["byteIntervalMicros"] = mouseByteIntervalMicros;
 
     if (pmCommonLib.ConfigHandler.SaveConfigFile(MOUSE_SETTINGS_CONFIG_FILE, data)) {
-        pmLogging.LogLn("[USB] Mouse settings saved: speed=" + String(mouseSpeedPercent) +
+        logAsync("[USB] Mouse settings saved: speed=" + String(mouseSpeedPercent) +
                         "% clockHalf=" + String(mouseClockHalfMicros) +
                         "us byteInterval=" + String(mouseByteIntervalMicros) + "us");
         return true;
     } else {
-        pmLogging.LogLn("[USB] Mouse settings save failed");
+        logAsync("[USB] Mouse settings save failed");
         return false;
     }
 }
@@ -658,7 +658,7 @@ void MyEspUsbHostClass::init()
     usb.setKeyboardLayout(ESP_USB_HOST_KEYBOARD_LAYOUT_DE_DE);
 
     usb.onDeviceConnected([](const EspUsbHostDeviceInfo& info) {
-        pmLogging.LogLn("[USB] Connected: " + String(info.product) +
+        logAsync("[USB] Connected: " + String(info.product) +
                         " VID=0x" + String(info.vid, HEX) +
                         " PID=0x" + String(info.pid, HEX) +
                         (info.isHub ? " (hub)" : ""));
@@ -686,12 +686,11 @@ void MyEspUsbHostClass::init()
     });
 
     usb.onDeviceDisconnected([](const EspUsbHostDeviceInfo& info) {
-        // Release first: logging writes to flash and may take a while.
         if (auto *dev = findDevice(info.address)) {
             releaseHeldInputs(*dev);
             *dev = {};
         }
-        pmLogging.LogLn("[USB] Disconnected");
+        logAsync("[USB] Disconnected");
 
         if (MyEspUsbHost.cachedAddress == info.address) {
             MyEspUsbHost.cachedAddress = 0;
@@ -705,6 +704,7 @@ void MyEspUsbHostClass::init()
             MyEspUsbHost.hidDesc.isMouse = false;
             MyEspUsbHost.hidDesc.address = 0;
             MyEspUsbHost.hidDesc.length = 0;
+            MyEspUsbHost.hidDesc.revision = MyEspUsbHost.hidDesc.revision + 1;
         }
 
         // Activity counters cover all devices; clear them with the last one.
@@ -753,20 +753,21 @@ void MyEspUsbHostClass::init()
             d.length = (len <= sizeof(d.data)) ? len : (uint16_t)sizeof(d.data);
             memcpy(d.data, desc.data, d.length);
             d.valid = true;
+            d.revision = d.revision + 1;
         }
 
         if (ok) {
             parsed.interfaceNumber = desc.interfaceNumber;
             if (auto *dev = findOrAddDevice(desc.address)) dev->mouseLayout = parsed;
             const auto &ml = parsed;
-            pmLogging.LogLn("[USB] Mouse layout: iface=" + String(ml.interfaceNumber) +
+            logAsync("[USB] Mouse layout: iface=" + String(ml.interfaceNumber) +
                             " reportId=" + String(ml.reportId) +
                             " buttons=" + String(ml.buttonCount) + "@bit" + String(ml.buttonBitOffset) +
                             " X=" + String(ml.xBitSize) + "bit@" + String(ml.xBitOffset) +
                             " Y=" + String(ml.yBitSize) + "bit@" + String(ml.yBitOffset) +
                             (ml.wheelPresent ? " Wheel=" + String(ml.wheelBitSize) + "bit@" + String(ml.wheelBitOffset) : String(" noWheel")));
         } else {
-            pmLogging.LogLn("[USB] HID descriptor: iface=" + String(desc.interfaceNumber) +
+            logAsync("[USB] HID descriptor: iface=" + String(desc.interfaceNumber) +
                             " len=" + String(desc.length) + " (no mouse layout in this interface)");
         }
     });
@@ -893,28 +894,28 @@ void MyEspUsbHostClass::init()
     EspUsbHostConfig config;
     config.taskCore = tskNO_AFFINITY;
     bool started = usb.begin(config);
-    pmLogging.LogLn(started
+    logAsync(started
         ? "[USB] Host started (ready)"
         : "[USB] Host FAILED to start/become ready, lastError=" + String(usb.lastErrorName()));
 }
 
 void MyEspUsbHostClass::DisplayInfo()
 {
-    pmLogging.LogLn("[*] USB information:");
+    logAsync("[*] USB information:");
     EspUsbHostDeviceInfo devices[ESP_USB_HOST_MAX_DEVICES];
     size_t devCount = usb.getDevices(devices, ESP_USB_HOST_MAX_DEVICES);
     if (devCount == 0) {
-        pmLogging.LogLn("  No devices connected");
+        logAsync("  No devices connected");
         return;
     }
     for (size_t d = 0; d < devCount; d++) {
-        pmLogging.LogLn("  Device: VID=0x" + String(devices[d].vid, HEX) +
+        logAsync("  Device: VID=0x" + String(devices[d].vid, HEX) +
                         " PID=0x" + String(devices[d].pid, HEX) +
                         " " + String(devices[d].product));
         EspUsbHostInterfaceInfo intfs[ESP_USB_HOST_MAX_INTERFACES];
         size_t n = usb.getInterfaces(devices[d].address, intfs, ESP_USB_HOST_MAX_INTERFACES);
         for (size_t i = 0; i < n; i++) {
-            pmLogging.LogLn("    IF " + String(intfs[i].number) +
+            logAsync("    IF " + String(intfs[i].number) +
                            " Class=0x" + String(intfs[i].interfaceClass, HEX) +
                            " Sub=0x" + String(intfs[i].interfaceSubClass, HEX) +
                            " Proto=0x" + String(intfs[i].interfaceProtocol, HEX));
