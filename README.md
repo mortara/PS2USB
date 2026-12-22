@@ -73,6 +73,13 @@ firmware with an OTA password is running. The connection is plain HTTP, so only
 use it in a network you trust. Requests from foreign web pages are always
 rejected, with or without a password.
 
+### Typing text
+
+Text sent from the web interface or MQTT is typed as key presses, so the adapter
+has to know which keyboard layout is active on the PC. Choose US (default) or
+German in the Keyboard section of the web interface. Characters without a key in
+that layout are skipped, and their number is logged.
+
 ## Mouse detection
 
 When a USB mouse connects, the adapter reads its **HID report descriptor** — the machine-readable table the device provides that describes the exact binary layout of its input reports. The descriptor is parsed once at connect time to extract:

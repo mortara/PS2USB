@@ -2,6 +2,10 @@
 
 namespace esp32_ps2dev {
 
+// A key press the host did not collect within this time (PC off, bus blocked)
+// is dropped, so that it is not typed much later. Releases never expire.
+static const uint32_t MAKE_CODE_MAX_AGE_MILLIS = 1000;
+
 // How long the host may take to send the argument byte of a two-byte command
 // (LEDs, typematic rate, scan code set) after our ACK.
 static const uint64_t HOST_ARGUMENT_TIMEOUT_MILLIS = 25;
@@ -52,6 +56,8 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
   switch ((Command)host_cmd) {
     case Command::RESET:  // reset
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Reset command received");
+      // The host starts over: nothing typed before may follow the reset.
+      flush_packet_queue();
       _stop_repeat();
       _typematic = DEFAULT_TYPEMATIC;
       // the while loop lets us wait for the host to be ready
@@ -65,7 +71,9 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::RESEND:  // resend
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Resend command received");
-      ack();
+      // The host wants the last byte again, not an ACK.
+      delayMicroseconds(_config_byte_interval_micros);
+      write_blocking(_last_byte, 20);
       break;
     case Command::SET_DEFAULTS:  // set defaults
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set defaults command received");
@@ -138,8 +146,13 @@ void PS2Keyboard::_send_make_code(scancodes::Key key) {
   for (uint8_t i = 0; i < packet.len; i++) {
     packet.data[i] = scancodes::MAKE_CODES[key][i];
   }
+  packet.max_age_ms = MAKE_CODE_MAX_AGE_MILLIS;
   send_packet_to_queue(packet);
 }
+
+// The second half of the queue is reserved for the break codes of keys that are
+// already down, because losing one of those leaves a key stuck on the host.
+bool PS2Keyboard::_queue_is_backed_up() { return uxQueueSpacesAvailable(_queue_packet) < PACKET_QUEUE_LENGTH / 2; }
 
 void PS2Keyboard::keydown(scancodes::Key key) {
   // An out-of-range key would index past the scan code tables.
@@ -147,7 +160,12 @@ void PS2Keyboard::keydown(scancodes::Key key) {
   if (!_data_reporting_enabled) return;
 
   xSemaphoreTake(_mutex_repeat, portMAX_DELAY);
+  if (_queue_is_backed_up()) {
+    xSemaphoreGive(_mutex_repeat);
+    return;
+  }
   _send_make_code(key);
+  _key_down[key] = true;
   if (_repeat_timer) {
     esp_timer_stop(_repeat_timer);  // fails harmlessly if it is not running
     // Pause has no break code and does not repeat on a real keyboard either.
@@ -170,7 +188,8 @@ void PS2Keyboard::keyup(scancodes::Key key) {
     _repeat_key = scancodes::K_KEY_COUNT;
     if (_repeat_timer) esp_timer_stop(_repeat_timer);
   }
-  if (_data_reporting_enabled) {
+  if (_data_reporting_enabled && (_key_down[key] || !_queue_is_backed_up())) {
+    _key_down[key] = false;
     PS2Packet packet;
     packet.len = scancodes::BREAK_CODES_LEN[key];
     for (uint8_t i = 0; i < packet.len; i++) {
@@ -224,352 +243,31 @@ void PS2Keyboard::type(std::initializer_list<scancodes::Key> keys) {
   }
 }
 
-void PS2Keyboard::type(const char* str) {
-  size_t i = 0;
-  while (str[i] != '\0') {
-    char c = str[i];
-    scancodes::Key key;
-    bool shift = false;
-    switch (c) {
-      case '\b':
-        key = scancodes::Key::K_BACKSPACE;
-        break;
-      case '\t':
-        key = scancodes::Key::K_TAB;
-        break;
-      case '\r':
-      case '\n':
-        key = scancodes::Key::K_RETURN;
-        break;
-      case ' ':
-        key = scancodes::Key::K_SPACE;
-        break;
-      case '!':
-        shift = true;
-        key = scancodes::Key::K_1;
-        break;
-      case '\"':
-        shift = true;
-        key = scancodes::Key::K_QUOTE;
-        break;
-      case '#':
-        shift = true;
-        key = scancodes::Key::K_3;
-        break;
-      case '$':
-        shift = true;
-        key = scancodes::Key::K_4;
-        break;
-      case '&':
-        shift = true;
-        key = scancodes::Key::K_7;
-        break;
-      case '\'':
-        key = scancodes::Key::K_QUOTE;
-        break;
-      case '(':
-        shift = true;
-        key = scancodes::Key::K_9;
-        break;
-      case ')':
-        shift = true;
-        key = scancodes::Key::K_0;
-        break;
-      case '*':
-        shift = true;
-        key = scancodes::Key::K_8;
-        break;
-      case '+':
-        shift = true;
-        key = scancodes::Key::K_EQUALS;
-        break;
-      case ',':
-        key = scancodes::Key::K_COMMA;
-        break;
-      case '-':
-        key = scancodes::Key::K_MINUS;
-        break;
-      case '.':
-        key = scancodes::Key::K_PERIOD;
-        break;
-      case '/':
-        key = scancodes::Key::K_SLASH;
-        break;
-      case '0':
-        key = scancodes::Key::K_0;
-        break;
-      case '1':
-        key = scancodes::Key::K_1;
-        break;
-      case '2':
-        key = scancodes::Key::K_2;
-        break;
-      case '3':
-        key = scancodes::Key::K_3;
-        break;
-      case '4':
-        key = scancodes::Key::K_4;
-        break;
-      case '5':
-        key = scancodes::Key::K_5;
-        break;
-      case '6':
-        key = scancodes::Key::K_6;
-        break;
-      case '7':
-        key = scancodes::Key::K_7;
-        break;
-      case '8':
-        key = scancodes::Key::K_8;
-        break;
-      case '9':
-        key = scancodes::Key::K_9;
-        break;
-      case ':':
-        shift = true;
-        key = scancodes::Key::K_SEMICOLON;
-        break;
-      case ';':
-        key = scancodes::Key::K_SEMICOLON;
-        break;
-      case '<':
-        shift = true;
-        key = scancodes::Key::K_COMMA;
-        break;
-      case '=':
-        key = scancodes::Key::K_EQUALS;
-        break;
-      case '>':
-        shift = true;
-        key = scancodes::Key::K_PERIOD;
-        break;
-      case '\?':
-        shift = true;
-        key = scancodes::Key::K_SLASH;
-        break;
-      case '@':
-        shift = true;
-        key = scancodes::Key::K_2;
-        break;
-      case '[':
-        key = scancodes::Key::K_LEFTBRACKET;
-        break;
-      case '\\':
-        key = scancodes::Key::K_BACKSLASH;
-        break;
-      case ']':
-        key = scancodes::Key::K_RIGHTBRACKET;
-        break;
-      case '^':
-        shift = true;
-        key = scancodes::Key::K_6;
-        break;
-      case '_':
-        shift = true;
-        key = scancodes::Key::K_MINUS;
-        break;
-      case '`':
-        key = scancodes::Key::K_BACKQUOTE;
-        break;
-      case 'a':
-        key = scancodes::Key::K_A;
-        break;
-      case 'b':
-        key = scancodes::Key::K_B;
-        break;
-      case 'c':
-        key = scancodes::Key::K_C;
-        break;
-      case 'd':
-        key = scancodes::Key::K_D;
-        break;
-      case 'e':
-        key = scancodes::Key::K_E;
-        break;
-      case 'f':
-        key = scancodes::Key::K_F;
-        break;
-      case 'g':
-        key = scancodes::Key::K_G;
-        break;
-      case 'h':
-        key = scancodes::Key::K_H;
-        break;
-      case 'i':
-        key = scancodes::Key::K_I;
-        break;
-      case 'j':
-        key = scancodes::Key::K_J;
-        break;
-      case 'k':
-        key = scancodes::Key::K_K;
-        break;
-      case 'l':
-        key = scancodes::Key::K_L;
-        break;
-      case 'm':
-        key = scancodes::Key::K_M;
-        break;
-      case 'n':
-        key = scancodes::Key::K_N;
-        break;
-      case 'o':
-        key = scancodes::Key::K_O;
-        break;
-      case 'p':
-        key = scancodes::Key::K_P;
-        break;
-      case 'q':
-        key = scancodes::Key::K_Q;
-        break;
-      case 'r':
-        key = scancodes::Key::K_R;
-        break;
-      case 's':
-        key = scancodes::Key::K_S;
-        break;
-      case 't':
-        key = scancodes::Key::K_T;
-        break;
-      case 'u':
-        key = scancodes::Key::K_U;
-        break;
-      case 'v':
-        key = scancodes::Key::K_V;
-        break;
-      case 'w':
-        key = scancodes::Key::K_W;
-        break;
-      case 'x':
-        key = scancodes::Key::K_X;
-        break;
-      case 'y':
-        key = scancodes::Key::K_Y;
-        break;
-      case 'z':
-        key = scancodes::Key::K_Z;
-        break;
-      case 'A':
-        shift = true;
-        key = scancodes::Key::K_A;
-        break;
-      case 'B':
-        shift = true;
-        key = scancodes::Key::K_B;
-        break;
-      case 'C':
-        shift = true;
-        key = scancodes::Key::K_C;
-        break;
-      case 'D':
-        shift = true;
-        key = scancodes::Key::K_D;
-        break;
-      case 'E':
-        shift = true;
-        key = scancodes::Key::K_E;
-        break;
-      case 'F':
-        shift = true;
-        key = scancodes::Key::K_F;
-        break;
-      case 'G':
-        shift = true;
-        key = scancodes::Key::K_G;
-        break;
-      case 'H':
-        shift = true;
-        key = scancodes::Key::K_H;
-        break;
-      case 'I':
-        shift = true;
-        key = scancodes::Key::K_I;
-        break;
-      case 'J':
-        shift = true;
-        key = scancodes::Key::K_J;
-        break;
-      case 'K':
-        shift = true;
-        key = scancodes::Key::K_K;
-        break;
-      case 'L':
-        shift = true;
-        key = scancodes::Key::K_L;
-        break;
-      case 'M':
-        shift = true;
-        key = scancodes::Key::K_M;
-        break;
-      case 'N':
-        shift = true;
-        key = scancodes::Key::K_N;
-        break;
-      case 'O':
-        shift = true;
-        key = scancodes::Key::K_O;
-        break;
-      case 'P':
-        shift = true;
-        key = scancodes::Key::K_P;
-        break;
-      case 'Q':
-        shift = true;
-        key = scancodes::Key::K_Q;
-        break;
-      case 'R':
-        shift = true;
-        key = scancodes::Key::K_R;
-        break;
-      case 'S':
-        shift = true;
-        key = scancodes::Key::K_S;
-        break;
-      case 'T':
-        shift = true;
-        key = scancodes::Key::K_T;
-        break;
-      case 'U':
-        shift = true;
-        key = scancodes::Key::K_U;
-        break;
-      case 'V':
-        shift = true;
-        key = scancodes::Key::K_V;
-        break;
-      case 'W':
-        shift = true;
-        key = scancodes::Key::K_W;
-        break;
-      case 'X':
-        shift = true;
-        key = scancodes::Key::K_X;
-        break;
-      case 'Y':
-        shift = true;
-        key = scancodes::Key::K_Y;
-        break;
-      case 'Z':
-        shift = true;
-        key = scancodes::Key::K_Z;
-        break;
+size_t PS2Keyboard::type(const char* str, TextLayout layout) {
+  size_t skipped = 0;
+  while (*str != '\0') {
+    const uint32_t codepoint = next_codepoint(str);
+    if (codepoint == '\r' && *str == '\n') continue;  // CR LF is one line break
+    const KeyStroke stroke = key_stroke_for(layout, codepoint);
+    if (stroke.key == scancodes::K_KEY_COUNT) {
+      skipped++;
+      continue;
+    }
 
-      default:
-        i++;
-        continue;
-        break;
-    }
-    if (shift) {
-      keydown(scancodes::Key::K_LSHIFT);
+    const bool has_modifier = stroke.shift || stroke.altgr;
+    const auto modifier = stroke.shift ? scancodes::K_LSHIFT : scancodes::K_RALT;
+    if (has_modifier) {
+      keydown(modifier);
       delay(10);
-      type(key);
-      delay(10);
-      keyup(scancodes::Key::K_LSHIFT);
-    } else {
-      type(key);
     }
-    i++;
+    type(stroke.key);
+    if (has_modifier) {
+      delay(10);
+      keyup(modifier);
+    }
+    if (stroke.dead) type(scancodes::K_SPACE);
   }
+  return skipped;
 }
 
 void PS2Keyboard::send_scancode(const std::vector<uint8_t>& scancode) {

@@ -68,10 +68,17 @@ class PS2Mouse : public PS2dev {
   void on_packet_discarded() override;
 
  protected:
+  int _handle_host_command(uint8_t host_cmd);
+  bool _is_streaming();
+  void _set_button(Button button, bool pressed);
   void _send_status();
   void _save_internal_state_to_nvs();
   void _load_internal_state_from_nvs();
+  friend void _taskfn_poll_mouse_count(void* arg);
   TaskHandle_t _task_poll_mouse_count;
+  // Held while a report is built *and* queued, so that reports reach the queue
+  // in the order in which their button states were current.
+  SemaphoreHandle_t _mutex_report = nullptr;
   nvs_handle _nvs_handle;
   bool _has_wheel = false;
   bool _has_4th_and_5th_buttons = false;

@@ -62,7 +62,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
 void setup() {
 
-    ps2CmdQueue = xQueueCreate(16, sizeof(PS2Cmd));
+    ps2CmdQueue = xQueueCreate(PS2_CMD_QUEUE_LENGTH, sizeof(PS2Cmd));
 
     Serial.begin(115200);
     Serial.println("Hello, world!");
@@ -136,6 +136,7 @@ void Task1code( void * parameter) {
     pmCommonLib.MQTTConnector.ConfigureCallback(mqtt_callback);
     pmCommonLib.MQTTConnector.ConfigureDevice("PS2Adapter", "MK1", "Patrick Mortara");
     MyEspUsbHost.LoadMouseSettings();
+    PS2Devices.LoadKeyboardSettings();
     PS2Cmd mouseTimingCmd;
     mouseTimingCmd.type = PS2CmdType::SET_MOUSE_TIMING;
     mouseTimingCmd.mouseTiming.clockHalfMicros = MyEspUsbHost.mouseClockHalfMicros;
@@ -146,6 +147,7 @@ void Task1code( void * parameter) {
     // Register after Start() so pmCommonLib's specific routes (e.g. /config) are
     // registered first and win against the "/" prefix match in ESPAsyncWebServer.
     pmCommonLib.WebServer.RegisterOn("/reboot", handleReboot, HTTP_POST);
+    pmCommonLib.WebServer.RegisterOn("/ps2/keyboard/settings", handleKeyboardSettings, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/keyboard", handleKeyboardEvent, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/curve", handleMouseCurve, HTTP_POST);
     pmCommonLib.WebServer.RegisterOn("/ps2/mouse/settings", handleMouseSettings, HTTP_POST);
@@ -160,7 +162,9 @@ void Task1code( void * parameter) {
     }
 }
 
-/// @brief This is the main task of the adapter. It handles USB input and PS/2 output
+/// @brief Sets up PS/2 and USB, then runs the queued web/MQTT commands one after
+/// the other. USB input does not pass through here: EspUsbHost's own task forwards
+/// it directly, so a command that takes long does not delay it.
 /// @param parameter 
 void Task2code( void * parameter) {
 
@@ -216,6 +220,9 @@ void Task2code( void * parameter) {
                     break;
                 case PS2CmdType::KEY_UP:
                     PS2Devices.KeyUp(cmd.key.key);
+                    break;
+                case PS2CmdType::KEY_TAP:
+                    PS2Devices.Type(cmd.key.key);
                     break;
                 case PS2CmdType::TYPE_TEXT:
                     PS2Devices.Type(cmd.text);

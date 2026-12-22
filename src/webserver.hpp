@@ -120,9 +120,8 @@ void handleKeyboardEvent(AsyncWebServerRequest *request) {
         cmd.type = PS2CmdType::KEY_UP; cmd.key.key = key;
         ps2Enqueue(cmd);
     } else if (action == "tap") {
-        cmd.type = PS2CmdType::KEY_DOWN; cmd.key.key = key;
-        ps2Enqueue(cmd);
-        cmd.type = PS2CmdType::KEY_UP;
+        // One command, so a full queue can't drop the release only.
+        cmd.type = PS2CmdType::KEY_TAP; cmd.key.key = key;
         ps2Enqueue(cmd);
     } else {
         request->send(400, "text/plain", "Unsupported keyboard action");
@@ -132,6 +131,20 @@ void handleKeyboardEvent(AsyncWebServerRequest *request) {
     MyEspUsbHost.lastKey.time = millis();
     MyEspUsbHost.lastKey.keycode = keycode;
     MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
+    request->redirect("/");
+}
+
+void handleKeyboardSettings(AsyncWebServerRequest *request) {
+    const String layout = postValue(request, "layout");
+    if (layout != "us" && layout != "de") {
+        request->send(400, "text/plain", "Unsupported keyboard layout");
+        return;
+    }
+    PS2Devices.SetTextLayout(layout == "de" ? esp32_ps2dev::TextLayout::DE : esp32_ps2dev::TextLayout::US);
+    if (!PS2Devices.SaveKeyboardSettings()) {
+        request->send(500, "text/plain", "Active until restart, but saving failed");
+        return;
+    }
     request->redirect("/");
 }
 
@@ -350,8 +363,14 @@ void handleRoot(AsyncWebServerRequest *request) {
 
     // PS/2 output controls
     html += "<h2>Send to PS/2 Ports</h2>";
+    const bool germanLayout = PS2Devices.GetTextLayout() == esp32_ps2dev::TextLayout::DE;
     html += "<div class='card wide'><b>Keyboard</b><br>"
-            "<form method='POST' action='/ps2/keyboard'>"
+            "<form class='controls' method='POST' action='/ps2/keyboard/settings'>"
+            "<label>Keyboard layout set on the PC<br><select name='layout'>"
+            "<option value='us'" + String(germanLayout ? "" : " selected") + ">US</option>"
+            "<option value='de'" + String(germanLayout ? " selected" : "") + ">German</option>"
+            "</select></label><button type='submit'>Save</button></form>";
+    html += "<form method='POST' action='/ps2/keyboard'>"
             "<label style='width:100%'>Text<br><textarea name='text' rows='3' maxlength='240' required></textarea></label><br>"
             "<button type='submit'>Type Text</button>"
             "</form>"

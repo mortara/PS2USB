@@ -16,6 +16,7 @@ enum class PS2CmdType : uint8_t {
     SET_MOUSE_TIMING,
     KEY_DOWN,
     KEY_UP,
+    KEY_TAP,
     TYPE_TEXT,
 };
 
@@ -30,6 +31,9 @@ struct PS2Cmd {
     };
 };
 
+// Commands run strictly one after the other. Typing a long text takes several
+// seconds, so the queue has to hold what arrives in the meantime.
+static const UBaseType_t PS2_CMD_QUEUE_LENGTH = 32;
 extern QueueHandle_t ps2CmdQueue;
 extern volatile uint32_t ps2QueueDroppedCount;
 

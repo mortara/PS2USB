@@ -16,9 +16,12 @@ static int16_t clamp_count(int32_t value, int32_t limit) {
 
 const uint32_t MOUSE_CLICK_PRESSING_DURATION_MILLIS = 100;
 const uint32_t MOUSE_BUTTON_REPORT_QUEUE_WAIT_MILLIS = 0;
+// Most packets of pending movement sent ahead of a button change.
+const int MAX_MOVE_PACKETS_BEFORE_BUTTON = 8;
 
 PS2Mouse::PS2Mouse(int clk, int data) : PS2dev(clk, data) {}
 void PS2Mouse::begin(bool restore_internal_state) {
+  _mutex_report = xSemaphoreCreateMutex();
   PS2dev::begin();
   _persist_state = restore_internal_state;
 
@@ -47,27 +50,32 @@ void PS2Mouse::begin(bool restore_internal_state) {
 }
 
 int PS2Mouse::reply_to_host(uint8_t host_cmd) {
-  uint8_t val;
   // Any host command empties the output buffer. Movement queued before it
   // would otherwise be sent in between the host's command/response pairs
   // (and be mistaken for responses) during the host's init sequence.
-  if ((Command)host_cmd != Command::RESEND) flush_packet_queue();
-  if (_mode == Mode::WRAP_MODE) {
-    switch ((Command)host_cmd) {
-      case Command::SET_WRAP_MODE:  // set wrap mode
-        PS2DEV_LOGD("PS2Mouse::reply_to_host: (WRAP_MODE) Set wrap mode command received");
-        ack();
-        reset_counter();
-        break;
-      case Command::RESET_WRAP_MODE:  // reset wrap mode
-        PS2DEV_LOGD("PS2Mouse::reply_to_host: (WRAP_MODE) Reset wrap mode command received");
-        ack();
-        reset_counter();
-        _mode = _last_mode;
-        _save_internal_state_to_nvs();
-        break;
-      default:
-        write(host_cmd);
+  bool lost_reports = false;
+  if ((Command)host_cmd != Command::RESEND) {
+    lost_reports = uxQueueMessagesWaiting(_queue_packet) > 0;
+    flush_packet_queue();
+  }
+  const int result = _handle_host_command(host_cmd);
+  // A flushed packet may have carried a button change: report the state again.
+  if (lost_reports) on_packet_discarded();
+  return result;
+}
+
+int PS2Mouse::_handle_host_command(uint8_t host_cmd) {
+  uint8_t val;
+  // In wrap mode every byte is echoed, except for these two commands.
+  if (_mode == Mode::WRAP_MODE && (Command)host_cmd != Command::RESET) {
+    if ((Command)host_cmd == Command::RESET_WRAP_MODE) {
+      PS2DEV_LOGD("PS2Mouse::reply_to_host: (WRAP_MODE) Reset wrap mode command received");
+      ack();
+      reset_counter();
+      _mode = _last_mode;
+      _save_internal_state_to_nvs();
+    } else {
+      write_blocking(host_cmd);
     }
     return 0;
   }
@@ -197,13 +205,15 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::READ_DATA:  // read data
       ack();
-      send_packet_to_queue(get_packet());
-      reset_counter();
+      // Keeps whatever does not fit into this packet for the next request.
+      send_packet_to_queue(get_packet_and_reset_counter());
       break;
     case Command::SET_STREAM_MODE:  // set stream mode
       PS2DEV_LOGD("PS2Mouse::reply_to_host: Set stream mode command received");
       ack();
       reset_counter();
+      _mode = Mode::STREAM_MODE;
+      _save_internal_state_to_nvs();
       break;
     case Command::STATUS_REQUEST:  // status request
       PS2DEV_LOGD("PS2Mouse::reply_to_host: Status request command received");
@@ -242,6 +252,8 @@ int PS2Mouse::reply_to_host(uint8_t host_cmd) {
 bool PS2Mouse::has_wheel() { return _has_wheel; }
 bool PS2Mouse::has_4th_and_5th_buttons() { return _has_4th_and_5th_buttons; }
 bool PS2Mouse::data_reporting_enabled() { return _data_reporting_enabled; }
+// Only in stream mode does the mouse send reports without being asked.
+bool PS2Mouse::_is_streaming() { return _data_reporting_enabled && _mode == Mode::STREAM_MODE; }
 
 void PS2Mouse::reset_counter() {
   taskENTER_CRITICAL(&_mutex_counter);
@@ -276,76 +288,46 @@ void PS2Mouse::on_packet_discarded() {
   taskEXIT_CRITICAL(&_mutex_counter);
 }
 
-void PS2Mouse::press(Button button) {
-  bool left;
-  bool right;
-  bool middle;
-  bool button_4;
-  bool button_5;
-  taskENTER_CRITICAL(&_mutex_counter);
-  switch (button) {
-    case Button::LEFT:
-      _button_left = 1;
-      break;
-    case Button::RIGHT:
-      _button_right = 1;
-      break;
-    case Button::MIDDLE:
-      _button_middle = 1;
-      break;
-    case Button::BUTTON_4:
-      _button_4th = 1;
-      break;
-    case Button::BUTTON_5:
-      _button_5th = 1;
-      break;
-    default:
-      break;
-  }
-  _count_or_button_changed = true;
-  left = _button_left;
-  right = _button_right;
-  middle = _button_middle;
-  button_4 = _button_4th;
-  button_5 = _button_5th;
-  taskEXIT_CRITICAL(&_mutex_counter);
-  send_button_report(0, 0, 0, left, right, middle, button_4, button_5);
-}
+void PS2Mouse::press(Button button) { _set_button(button, true); }
 
-void PS2Mouse::release(Button button) {
-  bool left;
-  bool right;
-  bool middle;
-  bool button_4;
-  bool button_5;
+void PS2Mouse::release(Button button) { _set_button(button, false); }
+
+void PS2Mouse::_set_button(Button button, bool pressed) {
+  xSemaphoreTake(_mutex_report, portMAX_DELAY);
+  // Send the movement collected so far with the old button state first;
+  // otherwise the host sees the click before the pointer has arrived.
+  if (_is_streaming()) {
+    for (int i = 0; i < MAX_MOVE_PACKETS_BEFORE_BUTTON && is_count_or_button_changed(); i++) {
+      if (send_packet_to_queue(get_packet_and_reset_counter()) != 0) break;
+    }
+  }
+
   taskENTER_CRITICAL(&_mutex_counter);
   switch (button) {
     case Button::LEFT:
-      _button_left = 0;
+      _button_left = pressed;
       break;
     case Button::RIGHT:
-      _button_right = 0;
+      _button_right = pressed;
       break;
     case Button::MIDDLE:
-      _button_middle = 0;
+      _button_middle = pressed;
       break;
     case Button::BUTTON_4:
-      _button_4th = 0;
+      _button_4th = pressed;
       break;
     case Button::BUTTON_5:
-      _button_5th = 0;
+      _button_5th = pressed;
       break;
     default:
       break;
   }
   _count_or_button_changed = true;
-  left = _button_left;
-  right = _button_right;
-  middle = _button_middle;
-  button_4 = _button_4th;
-  button_5 = _button_5th;
   taskEXIT_CRITICAL(&_mutex_counter);
-  send_button_report(0, 0, 0, left, right, middle, button_4, button_5);
+
+  // If the queue is full, the poll task reports the new state later.
+  if (_is_streaming() && send_packet_to_queue(get_packet_and_reset_counter()) != 0) on_packet_discarded();
+  xSemaphoreGive(_mutex_report);
 }
 
 void PS2Mouse::click(Button button) {
@@ -464,14 +446,14 @@ PS2Packet PS2Mouse::get_packet_and_reset_counter() {
 // Use with care, this function ignore the sample rate specified by the host.
 void PS2Mouse::send_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5) {
   PS2Packet packet = make_packet(x, y, wheel, left, right, middle, button_4, button_5);
-  if (_data_reporting_enabled) {
+  if (_is_streaming()) {
     send_packet_to_queue(packet);
   }
 }
 
 void PS2Mouse::send_button_report(int16_t x, int16_t y, int8_t wheel, bool left, bool right, bool middle, bool button_4, bool button_5) {
   PS2Packet packet = make_packet(x, y, wheel, left, right, middle, button_4, button_5);
-  if (_data_reporting_enabled) {
+  if (_is_streaming()) {
     send_packet_to_queue(packet, pdMS_TO_TICKS(MOUSE_BUTTON_REPORT_QUEUE_WAIT_MILLIS));
   }
 }
@@ -548,9 +530,14 @@ void _taskfn_poll_mouse_count(void* arg) {
   PS2Mouse* ps2mouse = (PS2Mouse*)arg;
   TickType_t last_wake = xTaskGetTickCount();
   while (true) {
-    if (ps2mouse->data_reporting_enabled() && ps2mouse->is_count_or_button_changed()) {
+    // While a packet is still waiting, keep collecting movement instead: the
+    // next packet then carries it all, and no backlog delays the pointer.
+    xSemaphoreTake(ps2mouse->_mutex_report, portMAX_DELAY);
+    if (ps2mouse->_is_streaming() && ps2mouse->is_count_or_button_changed() &&
+        uxQueueMessagesWaiting(ps2mouse->get_packet_queue_handle()) == 0) {
       ps2mouse->send_packet_to_queue(ps2mouse->get_packet_and_reset_counter());
     }
+    xSemaphoreGive(ps2mouse->_mutex_report);
     uint8_t sample_rate = ps2mouse->get_sample_rate();
     uint32_t report_interval_ms = sample_rate ? (1000 / sample_rate) : 10;
     // Fixed period: a plain delay() added the loop's own run time to every

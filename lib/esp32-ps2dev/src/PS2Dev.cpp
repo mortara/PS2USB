@@ -59,7 +59,10 @@ int PS2dev::write_blocking(unsigned char data, uint32_t max_wait_ms) {
   }
 }
 
-void PS2dev::flush_packet_queue() { xQueueReset(_queue_packet); }
+void PS2dev::flush_packet_queue() {
+  _flush_seq = _flush_seq + 1;
+  xQueueReset(_queue_packet);
+}
 
 int PS2dev::write(unsigned char data) {
   const auto clk_half_period_micros = _config_clk_half_period_micros;
@@ -101,6 +104,7 @@ int PS2dev::write(unsigned char data) {
   }
 
   _last_byte_end_us = esp_timer_get_time();
+  _last_byte = data;
   taskEXIT_CRITICAL(&mux);
 
   return 0;
@@ -200,6 +204,7 @@ int PS2dev::send_packet_to_queue(const PS2Packet& packet, TickType_t ticks_to_wa
   PS2Packet packet_copy = packet;
   packet_copy.queued_at_us = esp_timer_get_time();
   packet_copy.cmd_seq = _host_cmd_seq;
+  packet_copy.flush_seq = _flush_seq;
   if (xQueueSend(_queue_packet, &packet_copy, ticks_to_wait) == pdTRUE) {
     return 0;
   }
@@ -260,7 +265,14 @@ void _taskfn_send_packet(void* arg) {
     // byte. Sending the remaining bytes afterwards would leave the host one
     // or more bytes out of step with the packet boundaries.
     const bool discard_on_interrupt = ps2dev->discard_packet_on_host_interrupt();
-    bool discarded = discard_on_interrupt && ps2dev->_host_cmd_seq != packet.cmd_seq;
+    // Checked before every attempt to send a byte.
+    auto is_obsolete = [&](int bytes_sent) {
+      if (packet.flush_seq != ps2dev->_flush_seq) return true;
+      if (discard_on_interrupt && ps2dev->_host_cmd_seq != packet.cmd_seq) return true;
+      return bytes_sent == 0 && packet.max_age_ms != 0 &&
+             esp_timer_get_time() - packet.queued_at_us > uint64_t(packet.max_age_ms) * 1000;
+    };
+    bool discarded = is_obsolete(0);
     for (int i = 0; i < packet.len && !discarded; i++) {
       while (true) {
         int wrote = -1;
@@ -292,7 +304,7 @@ void _taskfn_send_packet(void* arg) {
         xSemaphoreGive(ps2dev->get_bus_mutex_handle());
         delay(1);
         xSemaphoreTake(ps2dev->get_bus_mutex_handle(), portMAX_DELAY);
-        if (discard_on_interrupt && ps2dev->_host_cmd_seq != packet.cmd_seq) {
+        if (is_obsolete(i)) {
           discarded = true;
           break;
         }

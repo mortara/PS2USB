@@ -243,42 +243,36 @@ static void storeMouseRawReport(const uint8_t *rawData,
     MyEspUsbHost.mouseRawHead = (idx + 1) % MyEspUsbHostClass::MOUSE_RAW_LOG_SIZE;
 }
 
+// The buttons PS/2 can report, in HID order. The host gets buttons 4 and 5 only
+// if it negotiated the 5-button IntelliMouse format (device ID 4).
+struct MouseButtonInfo {
+    esp32_ps2dev::PS2Mouse::Button button;
+    const char *name;
+};
+static const MouseButtonInfo MOUSE_BUTTONS[] = {
+    {esp32_ps2dev::PS2Mouse::Button::LEFT, "Left"},
+    {esp32_ps2dev::PS2Mouse::Button::RIGHT, "Right"},
+    {esp32_ps2dev::PS2Mouse::Button::MIDDLE, "Middle"},
+    {esp32_ps2dev::PS2Mouse::Button::BUTTON_4, "Back"},
+    {esp32_ps2dev::PS2Mouse::Button::BUTTON_5, "Forward"},
+};
+static const uint8_t MOUSE_BUTTON_COUNT = sizeof(MOUSE_BUTTONS) / sizeof(MOUSE_BUTTONS[0]);
+static const uint8_t MOUSE_BUTTON_MASK = (1u << MOUSE_BUTTON_COUNT) - 1;
+
 static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) {
     // Keep USB callbacks free of synchronous flash/serial logging. The RAM
     // event records below provide the web UI diagnostics without stalling input.
-    buttons &= 0x07;
-    previousButtons &= 0x07;
-    if (buttons == previousButtons) return;
-
-    uint8_t changed = buttons ^ previousButtons;
-    if (changed & 0x01) {
-        if (buttons & 0x01) {
-            MyEspUsbHost.RecordMouseButtonEvent("Left", "pressed");
-            PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::LEFT);
+    const uint8_t changed = (buttons ^ previousButtons) & MOUSE_BUTTON_MASK;
+    for (uint8_t i = 0; i < MOUSE_BUTTON_COUNT; i++) {
+        if (!(changed & (1u << i))) continue;
+        const auto &info = MOUSE_BUTTONS[i];
+        if (buttons & (1u << i)) {
+            MyEspUsbHost.RecordMouseButtonEvent(info.name, "pressed");
+            PS2Devices.PressMouseButton(info.button);
         } else {
-            MyEspUsbHost.RecordMouseButtonEvent("Left", "released");
-            MyEspUsbHost.RecordMouseClick(0);
-            PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::LEFT);
-        }
-    }
-    if (changed & 0x02) {
-        if (buttons & 0x02) {
-            MyEspUsbHost.RecordMouseButtonEvent("Right", "pressed");
-            PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::RIGHT);
-        } else {
-            MyEspUsbHost.RecordMouseButtonEvent("Right", "released");
-            MyEspUsbHost.RecordMouseClick(1);
-            PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::RIGHT);
-        }
-    }
-    if (changed & 0x04) {
-        if (buttons & 0x04) {
-            MyEspUsbHost.RecordMouseButtonEvent("Middle", "pressed");
-            PS2Devices.PressMouseButton(esp32_ps2dev::PS2Mouse::Button::MIDDLE);
-        } else {
-            MyEspUsbHost.RecordMouseButtonEvent("Middle", "released");
-            MyEspUsbHost.RecordMouseClick(2);
-            PS2Devices.ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button::MIDDLE);
+            MyEspUsbHost.RecordMouseButtonEvent(info.name, "released");
+            MyEspUsbHost.RecordMouseClick(i);
+            PS2Devices.ReleaseMouseButton(info.button);
         }
     }
 }
@@ -340,10 +334,8 @@ static void forwardMouseReport(DeviceInputState &dev,
                                int16_t y,
                                int8_t wheel,
                                uint8_t buttons) {
-    // Mask to the 3 buttons PS/2 actually models before change detection.
-    // Extra buttons (bits 3+) from high-button mice must not create spurious
-    // press/release events or corrupt the button state.
-    buttons &= 0x07;
+    // Buttons PS/2 can't report must not create spurious press/release events.
+    buttons &= MOUSE_BUTTON_MASK;
 
     storeMouseRawReport(rawData, rawLength, rawData, rawLength, libX, libY, libWheel, libButtons, buttons);
 
@@ -554,12 +546,7 @@ static bool parseHIDMouseLayout(const uint8_t *desc, uint16_t len,
 static const unsigned long DOUBLE_CLICK_WINDOW_MS = 800;
 
 static const char *mouseButtonName(uint8_t buttonIndex) {
-    switch (buttonIndex) {
-        case 0: return "Left";
-        case 1: return "Right";
-        case 2: return "Middle";
-        default: return "Unknown";
-    }
+    return buttonIndex < MOUSE_BUTTON_COUNT ? MOUSE_BUTTONS[buttonIndex].name : "Unknown";
 }
 
 void MyEspUsbHostClass::RecordMouseButtonEvent(const char *label, const char *action)

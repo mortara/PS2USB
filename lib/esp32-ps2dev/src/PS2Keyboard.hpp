@@ -8,6 +8,7 @@
 
 #include "PS2Dev.hpp"
 #include "ScanCodeSet2.h"
+#include "TextLayout.hpp"
 #include "Typematic.hpp"
 
 namespace esp32_ps2dev {
@@ -39,7 +40,9 @@ class PS2Keyboard : public PS2dev {
   void keyup(scancodes::Key key);
   void type(scancodes::Key key);
   void type(std::initializer_list<scancodes::Key> keys);
-  void type(const char* str);
+  // Types UTF-8 text for a host using the given layout. Blocks until all keys
+  // are queued. Returns how many characters the layout has no key for.
+  size_t type(const char* str, TextLayout layout = TextLayout::US);
   void send_scancode(const std::vector<uint8_t>& scancode);
 
  protected:
@@ -53,12 +56,15 @@ class PS2Keyboard : public PS2dev {
   void _send_make_code(scancodes::Key key);
   void _repeat_held_key();
   void _stop_repeat();
-  // Guards the repeat state and keeps make/break codes in order, so that a
+  bool _queue_is_backed_up();
+  // Guards the repeat and key state and keeps make/break codes in order, so that a
   // repeat can never be queued behind the break code of its own key.
   SemaphoreHandle_t _mutex_repeat = nullptr;
   esp_timer_handle_t _repeat_timer = nullptr;
   scancodes::Key _repeat_key = scancodes::K_KEY_COUNT;  // K_KEY_COUNT = none
   int64_t _repeat_due_us = 0;
+  // Keys whose make code was queued and whose break code was not yet.
+  bool _key_down[scancodes::K_KEY_COUNT] = {};
   volatile uint8_t _typematic = DEFAULT_TYPEMATIC;
   bool _data_reporting_enabled = true;
   bool _led_scroll_lock = false;

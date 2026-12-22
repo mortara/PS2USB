@@ -10,7 +10,7 @@ class PS2DevicesClass
         esp32_ps2dev::PS2Mouse *_mouse = nullptr;
         esp32_ps2dev::PS2Keyboard *_keyboard = nullptr;
 
-        static void TypeTaskFn(void *pvParameters);
+        volatile esp32_ps2dev::TextLayout _textLayout = esp32_ps2dev::TextLayout::US;
 
     public:
         bool CablesSwapped = false;
@@ -22,9 +22,16 @@ class PS2DevicesClass
         void KeyUp(esp32_ps2dev::scancodes::Key key);
         void KeyDown(esp32_ps2dev::scancodes::Key key);
 
+        // Type() and the click functions block until the whole sequence is
+        // sent. Call them only from the PS/2 command task (Task2code).
         void Type(esp32_ps2dev::scancodes::Key key);
         void Type(const char *text);
-        void Type(char ch);
+
+        // Keyboard layout set on the PC, used by Type(const char *).
+        esp32_ps2dev::TextLayout GetTextLayout();
+        void SetTextLayout(esp32_ps2dev::TextLayout layout);
+        void LoadKeyboardSettings();
+        bool SaveKeyboardSettings();
         uint8_t GetMouseSampleRate();
         esp32_ps2dev::PS2TimingStats GetMouseTimingStats();
         esp32_ps2dev::PS2TimingStats GetKeyboardTimingStats();

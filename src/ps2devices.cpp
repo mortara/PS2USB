@@ -1,7 +1,9 @@
 #include "ps2devices.h"
+#include "pmCommonLib.hpp"
 
 static const uint16_t DEFAULT_MOUSE_CLK_HALF_MICROS = 50;
 static const uint16_t DEFAULT_MOUSE_BYTE_INTERVAL_MICROS = 500;
+static const char *KEYBOARD_SETTINGS_CONFIG_FILE = "/keyboard_settings.txt";
 static const uint16_t MOUSE_CLICK_PRESS_MILLIS = 70;
 static const uint16_t MOUSE_DOUBLE_CLICK_GAP_MILLIS = 120;
 
@@ -62,42 +64,41 @@ void PS2DevicesClass::KeyUp(esp32_ps2dev::scancodes::Key key)
 
 void PS2DevicesClass::Type(esp32_ps2dev::scancodes::Key key)
 {
+    if (!_keyboard) return;
     _keyboard->type(key);
-}
-
-// PS2Keyboard::type(const char*) sends a keydown/delay(10)/keyup sequence per
-// character, blocking synchronously. TYPE_TEXT is dispatched from Task2code
-// (the USB->PS/2 forwarding loop) via the PS2 command queue, so a long string
-// (up to sizeof(PS2Cmd::text) = 241 chars) could block all USB mouse/keyboard
-// forwarding for several seconds. Run it on its own short-lived task instead.
-struct PS2TypeTaskArgs {
-    char text[241];
-};
-
-void PS2DevicesClass::TypeTaskFn(void *pvParameters)
-{
-    auto *args = static_cast<PS2TypeTaskArgs *>(pvParameters);
-    if (PS2Devices._keyboard) {
-        PS2Devices._keyboard->type(args->text);
-    }
-    delete args;
-    vTaskDelete(NULL);
 }
 
 void PS2DevicesClass::Type(const char *text)
 {
     if (!_keyboard) return;
-    auto *args = new PS2TypeTaskArgs{};
-    strncpy(args->text, text, sizeof(args->text) - 1);
-    args->text[sizeof(args->text) - 1] = '\0';
-    if (xTaskCreate(TypeTaskFn, "ps2type", 4096, args, 1, nullptr) != pdPASS) {
-        delete args;
+    size_t skipped = _keyboard->type(text, _textLayout);
+    if (skipped > 0) {
+        pmLogging.LogLn("[PS2] " + String(skipped) + " character(s) not typed: no key for them in the selected layout");
     }
 }
 
-void PS2DevicesClass::Type(char ch)
+esp32_ps2dev::TextLayout PS2DevicesClass::GetTextLayout()
 {
-    _keyboard->type(String(ch).c_str());
+    return _textLayout;
+}
+
+void PS2DevicesClass::SetTextLayout(esp32_ps2dev::TextLayout layout)
+{
+    _textLayout = layout;
+}
+
+void PS2DevicesClass::LoadKeyboardSettings()
+{
+    JsonDocument doc = pmCommonLib.ConfigHandler.LoadConfigFile(KEYBOARD_SETTINGS_CONFIG_FILE);
+    const String layout = doc["textLayout"] | "us";
+    SetTextLayout(layout == "de" ? esp32_ps2dev::TextLayout::DE : esp32_ps2dev::TextLayout::US);
+}
+
+bool PS2DevicesClass::SaveKeyboardSettings()
+{
+    JsonDocument data;
+    data["textLayout"] = _textLayout == esp32_ps2dev::TextLayout::DE ? "de" : "us";
+    return pmCommonLib.ConfigHandler.SaveConfigFile(KEYBOARD_SETTINGS_CONFIG_FILE, data);
 }
 
 uint8_t PS2DevicesClass::GetMouseSampleRate()
@@ -189,57 +190,20 @@ void PS2DevicesClass::ReleaseMouseButton(esp32_ps2dev::PS2Mouse::Button button)
     _mouse->release(button);
 }
 
-// Click/double-click used to run press/delay/release with blocking delay()
-// calls directly on the caller's task. Both are reached from Task2code (the
-// USB->PS/2 forwarding loop) via the PS2 command queue and from the web UI,
-// so blocking there for up to ~260ms (double-click) stalled all USB mouse/
-// keyboard forwarding and the USB connection watchdog for that long. Run the
-// press/delay/release sequence on its own short-lived task instead so the
-// caller returns immediately.
-struct PS2ClickTaskArgs {
-    esp32_ps2dev::PS2Mouse::Button button;
-    bool doubleClick;
-};
-
-static void ps2ClickTaskFn(void *pvParameters)
-{
-    auto *args = static_cast<PS2ClickTaskArgs *>(pvParameters);
-    esp32_ps2dev::PS2Mouse::Button button = args->button;
-    bool doubleClick = args->doubleClick;
-    delete args;
-
-    PS2Devices.PressMouseButton(button);
-    delay(MOUSE_CLICK_PRESS_MILLIS);
-    PS2Devices.ReleaseMouseButton(button);
-
-    if (doubleClick) {
-        delay(MOUSE_DOUBLE_CLICK_GAP_MILLIS);
-        PS2Devices.PressMouseButton(button);
-        delay(MOUSE_CLICK_PRESS_MILLIS);
-        PS2Devices.ReleaseMouseButton(button);
-    }
-
-    vTaskDelete(NULL);
-}
-
-static void startPS2ClickTask(esp32_ps2dev::PS2Mouse::Button button, bool doubleClick)
-{
-    auto *args = new PS2ClickTaskArgs{button, doubleClick};
-    if (xTaskCreate(ps2ClickTaskFn, "ps2click", 2048, args, 1, nullptr) != pdPASS) {
-        delete args;
-    }
-}
-
 void PS2DevicesClass::ClickMouseButton(esp32_ps2dev::PS2Mouse::Button button)
 {
     if (!_mouse) return;
-    startPS2ClickTask(button, false);
+    PressMouseButton(button);
+    delay(MOUSE_CLICK_PRESS_MILLIS);
+    ReleaseMouseButton(button);
 }
 
 void PS2DevicesClass::DoubleClickMouseButton(esp32_ps2dev::PS2Mouse::Button button)
 {
     if (!_mouse) return;
-    startPS2ClickTask(button, true);
+    ClickMouseButton(button);
+    delay(MOUSE_DOUBLE_CLICK_GAP_MILLIS);
+    ClickMouseButton(button);
 }
 
 PS2DevicesClass PS2Devices;

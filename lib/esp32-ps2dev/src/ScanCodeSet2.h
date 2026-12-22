@@ -1,7 +1,7 @@
 #ifndef DD85C2BD_1EA1_416E_B227_80C3C8C3E40A
 #define DD85C2BD_1EA1_416E_B227_80C3C8C3E40A
 
-#include "Arduino.h"
+#include <stdint.h>
 
 // Source: http://www.computer-engineering.org/ps2keyboard/scancodes2.html
 // Archive: https://web.archive.org/web/20100225093757/http://www.computer-engineering.org/ps2keyboard/scancodes2.html

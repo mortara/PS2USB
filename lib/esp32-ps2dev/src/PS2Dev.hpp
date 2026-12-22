@@ -30,6 +30,11 @@ class PS2Packet {
   // Value of the host-command counter when the packet was queued. A packet
   // queued before a later host command is stale (see _taskfn_send_packet).
   uint32_t cmd_seq = 0;
+  // Value of the flush counter when the packet was queued. The packet the send
+  // task already holds is not in the queue any more, so a flush can't reach it.
+  uint32_t flush_seq = 0;
+  // Drop the packet if sending has not started after this time (0 = never).
+  uint32_t max_age_ms = 0;
   uint8_t len = 0;
   uint8_t data[16];
 };
@@ -59,7 +64,7 @@ class PS2dev {
   int write(unsigned char data);
   // Retries write() once per millisecond until it succeeds or max_wait_ms passed.
   int write_blocking(unsigned char data, uint32_t max_wait_ms = 50);
-  // Drops every packet that is still waiting in the send queue.
+  // Drops every packet that is not completely sent yet.
   void flush_packet_queue();
   // A device that returns true here (the mouse) drops a packet the host
   // interrupted instead of sending its remaining bytes later: the host has
@@ -83,6 +88,9 @@ class PS2dev {
   friend void _taskfn_send_packet(void* arg);
   friend void _taskfn_process_host_request(void* arg);
   volatile uint32_t _host_cmd_seq = 0;
+  volatile uint32_t _flush_seq = 0;
+  // Last byte the host completely received, whoever sent it.
+  volatile uint8_t _last_byte = 0;
   // esp_timer time at which write() last finished a byte.
   volatile int64_t _last_byte_end_us = 0;
   // Last thing sent to the host, repeated on a Resend (0xFE) request.
