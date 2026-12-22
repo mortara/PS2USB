@@ -2,7 +2,6 @@
 #define BBF49036_AEBA_4E9F_A8ED_F5017C12A915
 
 #include <esp_timer.h>
-#include <nvs_flash.h>
 
 #include <vector>
 
@@ -31,7 +30,7 @@ class PS2Keyboard : public PS2dev {
     SET_RESET_LEDS = 0xED,
     BAT_SUCCESS = 0xAA,
   };
-  void begin(bool restore_internal_state = false);
+  void begin();
   bool data_reporting_enabled();
   bool is_scroll_lock_led_on();
   bool is_num_lock_led_on();
@@ -46,9 +45,6 @@ class PS2Keyboard : public PS2dev {
   void send_scancode(const std::vector<uint8_t>& scancode);
 
  protected:
-  void _save_internal_state_to_nvs();
-  void _load_internal_state_from_nvs();
-  nvs_handle _nvs_handle;
 
   // Typematic repeat: like a real PS/2 keyboard, the most recently pressed key
   // is sent again and again until it is released or another key is pressed.

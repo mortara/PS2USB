@@ -3,18 +3,22 @@
 #include <stdint.h>
 
 struct MouseCurve {
+    static constexpr int POINTS = 5;
+    static constexpr float MIN_GAIN = 0.25f, MAX_GAIN = 3.0f;
+    static constexpr bool isValidGain(float gain) { return gain >= MIN_GAIN && gain <= MAX_GAIN; }  // false for NaN
+
     bool enabled = false;
-    float gain[5] = {1, 1, 1, 1, 1};
-    static constexpr float speed[5] = {0, 100, 300, 1000, 3000};
+    float gain[POINTS] = {1, 1, 1, 1, 1};
+    static constexpr float speed[POINTS] = {0, 100, 300, 1000, 3000};
     constexpr float factor(float velocity) const {
         if (!enabled) return 1;
-        for (int i = 1; i < 5; ++i) {
+        for (int i = 1; i < POINTS; ++i) {
             if (velocity <= speed[i]) {
                 float t = (velocity - speed[i-1]) / (speed[i] - speed[i-1]);
                 return gain[i-1] + t * (gain[i] - gain[i-1]);
             }
         }
-        return gain[4];
+        return gain[POINTS - 1];
     }
 };
 

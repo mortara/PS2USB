@@ -8,3 +8,4 @@ src/secrets.h
 .vscode/settings.json
 /wiring/wiring-backups
 wiring/fp-info-cache
+compile_commands.json

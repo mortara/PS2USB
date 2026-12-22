@@ -1,8 +1,6 @@
+#pragma once
 #include <PS2Mouse.hpp>
 #include <PS2Keyboard.hpp>
-
-#ifndef PS2DEVICES_H
-#define PS2DEVICES_H
 
 class PS2DevicesClass
 {
@@ -23,7 +21,7 @@ class PS2DevicesClass
         void KeyDown(esp32_ps2dev::scancodes::Key key);
 
         // Type() and the click functions block until the whole sequence is
-        // sent. Call them only from the PS/2 command task (Task2code).
+        // sent. Other tasks use ps2_commands.h instead.
         void Type(esp32_ps2dev::scancodes::Key key);
         void Type(const char *text);
 
@@ -55,4 +53,3 @@ class PS2DevicesClass
 
 
 extern PS2DevicesClass PS2Devices;
-#endif

@@ -1,9 +1,8 @@
 #include "ps2devices.h"
 #include "pmCommonLib.hpp"
 #include "async_log.h"
+#include "setting_range.h"
 
-static const uint16_t DEFAULT_MOUSE_CLK_HALF_MICROS = 50;
-static const uint16_t DEFAULT_MOUSE_BYTE_INTERVAL_MICROS = 500;
 static const char *KEYBOARD_SETTINGS_CONFIG_FILE = "/keyboard_settings.txt";
 static const uint16_t MOUSE_CLICK_PRESS_MILLIS = 70;
 static const uint16_t MOUSE_DOUBLE_CLICK_GAP_MILLIS = 120;
@@ -20,17 +19,10 @@ PS2DevicesClass::~PS2DevicesClass()
     }
 }
 
-// PS2dev's tasks default to the same core as EspUsbHost's task (1 / APP_CPU).
-// We spent a long time chasing a severe, erratic typing lag by tuning the
-// priority balance between them (see git history) — that turned out to be a
-// red herring: the actual cause was pmLogging.LogLn() synchronously writing
-// to flash on every keystroke log call, blocking the USB report-processing
-// callback itself. Fixed by removing that per-keystroke logging (usbhost.cpp)
-// rather than by scheduling changes. The tasks stay on core 0; they mostly
-// sleep, because a timer interrupt clocks the bytes out (PS2dev::write()). That
-// interrupt runs on the core that calls InitKeyboard()/InitMouse(): core 1,
-// away from the WiFi interrupts. Only bytes *from* the host, i.e. commands, are
-// still read with interrupts disabled (about 1 ms each, on core 0).
+// The PS/2 tasks mostly sleep, because a timer interrupt clocks the bytes out
+// (PS2dev::write()). That interrupt runs on the core that calls InitKeyboard()
+// and InitMouse(): core 1, away from the WiFi interrupts. Only bytes *from* the
+// host, i.e. commands, are read with interrupts disabled (about 1 ms each).
 static const BaseType_t PS2DEV_TASK_CORE = 0;
 static const UBaseType_t PS2DEV_TASK_PRIORITY = 10;
 
@@ -49,8 +41,8 @@ void PS2DevicesClass::InitMouse(int clock, int data)
 {
     _mouse = new esp32_ps2dev::PS2Mouse(clock, data);
     _mouse->config(PS2DEV_TASK_PRIORITY, PS2DEV_TASK_CORE);
-    _mouse->set_clk_half_period_micros(DEFAULT_MOUSE_CLK_HALF_MICROS);
-    _mouse->set_byte_interval_micros(DEFAULT_MOUSE_BYTE_INTERVAL_MICROS);
+    _mouse->set_clk_half_period_micros(MOUSE_CLOCK_HALF_MICROS.fallback);
+    _mouse->set_byte_interval_micros(MOUSE_BYTE_INTERVAL_MICROS.fallback);
     _mouse->begin();
 }
 
@@ -151,12 +143,12 @@ uint8_t PS2DevicesClass::GetMouseDeviceId()
 
 uint16_t PS2DevicesClass::GetMouseClockHalfPeriodMicros()
 {
-    return _mouse ? _mouse->get_clk_half_period_micros() : DEFAULT_MOUSE_CLK_HALF_MICROS;
+    return _mouse ? _mouse->get_clk_half_period_micros() : MOUSE_CLOCK_HALF_MICROS.fallback;
 }
 
 uint16_t PS2DevicesClass::GetMouseByteIntervalMicros()
 {
-    return _mouse ? _mouse->get_byte_interval_micros() : DEFAULT_MOUSE_BYTE_INTERVAL_MICROS;
+    return _mouse ? _mouse->get_byte_interval_micros() : MOUSE_BYTE_INTERVAL_MICROS.fallback;
 }
 
 uint16_t PS2DevicesClass::GetMouseClickPressMillis()

@@ -1,8 +1,6 @@
 #ifndef BF34F287_08B4_47E4_9442_B0CEF4061E96
 #define BF34F287_08B4_47E4_9442_B0CEF4061E96
 
-#include <nvs_flash.h>
-
 #include "PS2Dev.hpp"
 
 namespace esp32_ps2dev {
@@ -42,7 +40,7 @@ class PS2Mouse : public PS2dev {
     BUTTON_5,
   };
 
-  void begin(bool restore_internal_state = false);
+  void begin();
   int reply_to_host(uint8_t host_cmd);
   bool has_wheel();
   bool has_4th_and_5th_buttons();
@@ -72,19 +70,14 @@ class PS2Mouse : public PS2dev {
   bool _is_streaming();
   void _set_button(Button button, bool pressed);
   void _send_status();
-  void _save_internal_state_to_nvs();
-  void _load_internal_state_from_nvs();
   friend void _taskfn_poll_mouse_count(void* arg);
   TaskHandle_t _task_poll_mouse_count;
   // Held while a report is built *and* queued, so that reports reach the queue
   // in the order in which their button states were current.
   SemaphoreHandle_t _mutex_report = nullptr;
-  nvs_handle _nvs_handle;
   bool _has_wheel = false;
   bool _has_4th_and_5th_buttons = false;
   bool _data_reporting_enabled = false;
-  // Only write state to flash if begin() was asked to restore it on boot.
-  bool _persist_state = false;
   ResolutionCode _resolution = ResolutionCode::RES_4;
   Scale _scale = Scale::ONE_ONE;
   Mode _mode = Mode::STREAM_MODE;

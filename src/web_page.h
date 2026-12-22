@@ -1,7 +1,7 @@
 #pragma once
 
 // The whole page is constant and sent straight from flash. Everything that
-// changes comes from /api/status (handleStatus() in webserver.hpp).
+// changes comes from /api/status (handleStatus() in web_handlers.cpp).
 static const char WEB_PAGE[] = R"HTML(<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -53,7 +53,7 @@ a{color:var(--accent)}
 <label>Keyboard layout set on the PC<br><select name="layout" id="layout"><option value="us">US</option><option value="de">German</option></select></label>
 <button type="submit">Save</button></form>
 <form method="POST" action="/ps2/keyboard" data-clear>
-<label style="width:100%">Text<br><textarea name="text" rows="3" maxlength="240" required></textarea></label><br>
+<label style="width:100%">Text<br><textarea name="text" id="text" rows="3" required></textarea></label><br>
 <button type="submit">Type Text</button></form>
 <form class="controls" method="POST" action="/ps2/keyboard">
 <label>Key<br><select name="key">
@@ -69,9 +69,9 @@ a{color:var(--accent)}
 
 <div class="card wide"><b>Mouse</b>
 <form class="controls" method="POST" action="/ps2/mouse"><input type="hidden" name="event" value="move">
-<label>X<br><input class="num" type="number" name="dx" min="-500" max="500" value="0"></label>
-<label>Y<br><input class="num" type="number" name="dy" min="-500" max="500" value="0"></label>
-<label>Wheel<br><input class="num" type="number" name="wheel" min="-20" max="20" value="0"></label>
+<label>X<br><input class="num" type="number" name="dx" id="dx" value="0"></label>
+<label>Y<br><input class="num" type="number" name="dy" id="dy" value="0"></label>
+<label>Wheel<br><input class="num" type="number" name="wheel" id="wheel" value="0"></label>
 <button type="submit">Move</button></form>
 <div class="controls">
 <form method="POST" action="/ps2/mouse"><input type="hidden" name="event" value="move"><input type="hidden" name="dy" value="25"><button type="submit">Up</button></form>
@@ -88,9 +88,9 @@ a{color:var(--accent)}
 <div class="card wide"><b>PS/2 Mouse Calibration</b><br>
 <span class="dim" id="settings"></span>
 <form class="controls" method="POST" action="/ps2/mouse/settings">
-<label>Speed %<br><input class="num" type="number" name="speedPercent" id="speed" min="25" max="200" required></label>
-<label>Clock half us<br><input class="num" type="number" name="clockHalf" id="clock" min="30" max="80" required></label>
-<label>Byte gap us<br><input class="num" type="number" name="byteInterval" id="gap" min="50" max="2000" required></label>
+<label>Speed %<br><input class="num" type="number" name="speedPercent" id="speed" required></label>
+<label>Clock half us<br><input class="num" type="number" name="clockHalf" id="clock" required></label>
+<label>Byte gap us<br><input class="num" type="number" name="byteInterval" id="gap" required></label>
 <button type="submit">Save</button></form></div>
 
 <div class="card" style="max-width:800px"><b>Mouse response curve</b>
@@ -100,7 +100,7 @@ a{color:var(--accent)}
 <button type="button" id="curveLinear">Linear</button><button type="button" id="curveFine">Fine control</button><button type="button" id="curveReset">Reset editor</button></div>
 <svg id="curvePlot" viewBox="0 0 700 300" role="img" aria-label="Mouse speed in counts per second versus gain" style="width:100%;background:#f5f8fc;touch-action:none;border-radius:8px"></svg>
 <div id="curveInputs" style="display:flex;gap:12px;flex-wrap:wrap"></div>
-<p>Speed axis uses compressed spacing: 0, 100, 300, 1000, 3000 USB counts/s. Gain is interpolated linearly in speed; above 3000 the last gain applies.</p>
+<p>The speed axis (USB counts/s) uses compressed spacing. Gain is interpolated linearly in speed; above the last point its gain applies.</p>
 <button type="button" id="curveTest">Test (RAM)</button> <button type="button" id="curveSave">Save</button>
 <p id="curveStatus" role="status">Editor changes apply only after Test or Save. Reset editor restores values from page load.</p></div>
 
@@ -178,6 +178,10 @@ function showDescriptor(d){
 }
 function showRaw(raw){if(raw)rows('rawlog',raw.map(r=>[ago(r.age),r.length,r.data.replace(/(..)(?=.)/g,'$1 '),r.x,r.y,r.wheel,hex(r.buttons),hex(r.decoded)]));}
 
+function setLimits(limits){
+  for(const [id,[min,max]] of Object.entries(limits.inputs)){$(id).min=min;$(id).max=max;}
+  $('text').maxLength=limits.textBytes;
+}
 let loaded=false,wantedRevision=-1;
 function show(s){
   $('host').textContent=s.host;
@@ -185,7 +189,7 @@ function show(s){
   $('uptime').textContent=Math.floor(u/3600)+'h '+Math.floor(u/60)%60+'m '+u%60+'s';
   $('settings').textContent='Current speed: '+s.settings.speed+'%, clock half: '+s.settings.clock+' us, byte gap: '+s.settings.gap+' us';
   // Form fields are only filled once, so that polling never overwrites input.
-  if(!loaded){loaded=true;$('layout').value=s.layout;$('speed').value=s.settings.speed;$('clock').value=s.settings.clock;$('gap').value=s.settings.gap;startCurveEditor(s.curve);}
+  if(!loaded){loaded=true;setLimits(s.limits);$('layout').value=s.layout;$('speed').value=s.settings.speed;$('clock').value=s.settings.clock;$('gap').value=s.settings.gap;startCurveEditor(s.curve,s.limits.gain);}
   showDevice(s);showActivity(s);showDescriptor(s.descriptor);showRaw(s.raw);
   wantedRevision=s.descriptor.revision;
 }
@@ -224,22 +228,22 @@ rawChk.checked=localStorage.getItem('rawLog')==='true';
 $('rawlog').hidden=!rawChk.checked;
 rawChk.onchange=()=>{localStorage.setItem('rawLog',rawChk.checked);$('rawlog').hidden=!rawChk.checked;poll();};
 
-function startCurveEditor(initial){
-  let gain=initial.gain.slice();const speeds=[0,100,300,1000,3000];
+function startCurveEditor(initial,[minGain,maxGain]){
+  let gain=initial.gain.slice();const speeds=initial.speeds;
   const plot=$('curvePlot'),enabled=$('curveEnabled'),status=$('curveStatus');enabled.checked=initial.enabled;
   const ns='http://www.w3.org/2000/svg';
   function el(tag,attrs,text){const n=document.createElementNS(ns,tag);Object.entries(attrs).forEach(([k,v])=>n.setAttribute(k,v));if(text)n.textContent=text;plot.appendChild(n);return n;}
-  const px=i=>65+i*145,py=g=>250-(g-.25)/2.75*220;
+  const px=i=>65+i*145,py=g=>250-(g-minGain)/(maxGain-minGain)*220;
   const inputs=speeds.map((speed,i)=>{
     const label=node('label',speed+' counts/s'),input=document.createElement('input');
-    input.type='number';input.min='.25';input.max='3';input.step='.05';input.style.width='90px';input.setAttribute('aria-label','Gain at '+speed+' counts per second');
+    input.type='number';input.min=minGain;input.max=maxGain;input.step='.05';input.style.width='90px';input.setAttribute('aria-label','Gain at '+speed+' counts per second');
     label.append(document.createElement('br'),input);$('curveInputs').append(label);
-    input.addEventListener('change',()=>{const v=Number(input.value);if(!Number.isFinite(v)||v<.25||v>3){input.value=gain[i];return;}gain[i]=v;draw();dirty();});
+    input.addEventListener('change',()=>{const v=Number(input.value);if(!Number.isFinite(v)||v<minGain||v>maxGain){input.value=gain[i];return;}gain[i]=v;draw();dirty();});
     return input;});
   function dirty(){status.textContent='Changed in editor; press Test or Save to apply.';}
   function draw(){
     plot.replaceChildren();
-    [.25,1,2,3].forEach(g=>{el('line',{x1:65,x2:645,y1:py(g),y2:py(g),stroke:'#cbd5e1'});el('text',{x:10,y:py(g)+5,fill:'#334155'},g+'x');});
+    [minGain,1,2,maxGain].forEach(g=>{el('line',{x1:65,x2:645,y1:py(g),y2:py(g),stroke:'#cbd5e1'});el('text',{x:10,y:py(g)+5,fill:'#334155'},g+'x');});
     el('text',{x:65,y:18,fill:'#334155'},'Gain');
     speeds.forEach((s,i)=>el('text',{x:px(i),y:278,'text-anchor':'middle',fill:'#334155'},String(s)));
     el('polyline',{points:gain.map((g,i)=>px(i)+','+py(g)).join(' '),fill:'none',stroke:'#2059a5','stroke-width':3});
@@ -247,7 +251,7 @@ function startCurveEditor(initial){
   }
   let drag=-1;
   plot.addEventListener('pointerdown',e=>{if(!e.target.hasAttribute('data-point'))return;drag=Number(e.target.getAttribute('data-point'));plot.setPointerCapture(e.pointerId);});
-  plot.addEventListener('pointermove',e=>{if(drag<0)return;const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(plot.getScreenCTM().inverse());gain[drag]=Math.round(Math.max(.25,Math.min(3,.25+(250-p.y)*2.75/220))*100)/100;draw();dirty();});
+  plot.addEventListener('pointermove',e=>{if(drag<0)return;const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(plot.getScreenCTM().inverse());gain[drag]=Math.round(Math.max(minGain,Math.min(maxGain,minGain+(250-p.y)*(maxGain-minGain)/220))*100)/100;draw();dirty();});
   ['pointerup','pointercancel','lostpointercapture'].forEach(event=>plot.addEventListener(event,()=>drag=-1));
   const preset=(values,on)=>{gain=values.slice();enabled.checked=on;draw();dirty();};
   $('curveLinear').onclick=()=>preset([1,1,1,1,1],true);

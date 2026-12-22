@@ -1,4 +1,4 @@
-#pragma once
+#include "access_control.h"
 #include <ArduinoOTA.h>
 #include "pmCommonLib.hpp"
 #include "origin_check.h"
@@ -17,10 +17,7 @@
 #define OTA_PASSWORD ""
 #endif
 
-// Protects every page of the web server, including the ones pmCommonLib
-// registers (/config, WebSerial), and OTA uploads. Call between
-// pmCommonLib.Setup() and pmCommonLib.Start().
-inline void setupAccessControl() {
+void setupAccessControl() {
     static const char webUser[] = WEB_USER;
     static const char webPassword[] = WEB_PASSWORD;
     static const char otaPassword[] = OTA_PASSWORD;

@@ -6,17 +6,44 @@ This is currently very much WIP and a lot of things don't work as expected.
 
 ## Libraries
 
-This project makes ue of the following libs:
- - https://github.com/hrko/esp32-ps2dev (I forked it to try some stuff)
- - https://github.com/mallardtheduck/EspUsbHost  (I forked it to try some stuff)
- - https://github.com/mathieucarbou/MycilaWebSerial
- - https://github.com/mathieucarbou/AsyncTCP
- - https://github.com/mathieucarbou/ESPAsyncWebServer
+This project makes use of the following libs:
+ - https://github.com/hrko/esp32-ps2dev (heavily modified copy in `lib/esp32-ps2dev`)
+ - https://github.com/tanakamasayuki/EspUsbHost
+ - https://github.com/mortara/pmCommonLib (WiFi, OTA, web server, MQTT, logging), which uses
+   ESPAsyncWebServer, AsyncTCP, MycilaWebSerial, PubSubClient and ArduinoJson
 
 ## Development
 
 I was using PlatformIO initially but since i need more recent USB features of esp-idf, i switched to pioarduino:
 https://github.com/pioarduino
+
+`pio run -e esp32s3` builds the adapter. The platform, the Arduino core and the
+direct libraries are pinned to fixed versions in `platformio.ini`; the comments
+there say why.
+
+### Source files
+
+File in `src/`          | Purpose
+------------------------|----------------
+`main.cpp`              | Pins, DIP switches, tasks, debug keys
+`usbhost`               | USB callbacks, state per device, forwarding to PS/2
+`hid_mouse.h`           | HID report descriptor parser and mouse report decoder
+`usb_keymap.h`          | USB key codes to PS/2 keys
+`mousecurve.h`          | Mouse speed and response curve
+`mouse_settings`, `setting_range.h` | Stored mouse settings; limits and defaults of all settings
+`ps2devices`            | Access to the PS/2 keyboard and mouse
+`ps2_commands`          | Queue for input from the web page and MQTT
+`input_activity`        | Last input and counters for the web page
+`web_handlers`, `web_page.h` | HTTP handlers and the static page
+`mqtt_control`          | Home Assistant buttons and text field
+`access_control`, `origin_check.h` | Password and cross-origin protection
+`async_log`             | Logging without waiting for flash writes
+`usb_host_probe.cpp`    | Separate diagnostic firmware, see below
+
+### Tests
+
+The files in `test/` check the hardware-independent logic with `static_assert`.
+They are compiled with every `pio run`, so a failing test breaks the build.
 
 ## Hardware
 
@@ -104,7 +131,7 @@ Each incoming report is then decoded by extracting signed integers at the exact 
 
 If the descriptor cannot be parsed (e.g. the device does not expose one, or it contains no recognisable X/Y axes), the adapter falls back to the values the underlying EspUsbHost library provides, which handles standard boot-protocol mice correctly.
 
-Coordinates are clamped to ±127 before being forwarded over PS/2. The PS/2 protocol carries overflow flags for larger movements, but many retro host drivers react to those flags with wild cursor jumps or a mouse reset; clamping avoids that while staying well below the 255 overflow threshold even when the host applies its optional 2:1 scale mode.
+Fast movements are not cut off: a PS/2 packet carries a limited distance, and the rest follows in the next packets.
 
 ## Problems
 
@@ -120,33 +147,23 @@ pio device monitor -b 115200
 ```
 
 Reset the board after opening the monitor. Connect one mouse or keyboard directly,
-without a hub, and preserve the device's normal 5 V supply. `[PROBE] ENUM` shows
-that the device descriptor reached the enumeration callback; `[PROBE] NEW_DEV`
+without a hub, and preserve the device's normal 5 V supply. `[PROBE] NEW_DEV`
 shows that enumeration completed. The periodic `alive` line reports the number
 of enumerated devices, not electrical attachment detection.
 
-For comparison, upload `usb-probe-no-filter` using the same procedure. It omits
-the enumeration callback to test the reported Arduino-ESP32 3.3.11 regression:
+All environments use Arduino 3.3.10 with ESP-IDF 5.5.4, because USB host
+detection is broken in 3.3.11:
 https://github.com/espressif/arduino-esp32/issues/12778
-If only `usb-probe` detects the device, that reproduces the callback-dependent
-failure. It does not by itself explain an adapter failure, since the currently
-installed EspUsbHost 2.8.0 already registers an accepting callback.
+`enumeration callback OFF` is expected with this version, and `[PROBE] ENUM` is
+therefore absent even when detection works.
+
+To try a newer Arduino version, change `platform_packages` in `[env:esp32s3]`.
+`usb-probe` then tests that version. `usb-probe-no-filter` does the same without
+the enumeration callback: if only `usb-probe` detects the device, the version
+still has the bug from the issue above. For a comparison with the known good
+version, enter the 3.3.10 packages in `[env:usb-probe-3310]`.
 
 Restore the adapter afterwards with `pio run -e esp32s3 -t upload` via UART.
-
-If the callback-enabled test also finds no device, compare with
-`pio run -e usb-probe-3310 -t upload`. This uses the same diagnostic source,
-Arduino 3.3.10 and its matching ESP-IDF 5.5.4 libraries. Check the startup version
-line and look for `NEW_DEV` while keeping the device, wiring and power unchanged.
-`enumeration callback OFF` is expected with the 3.3.10 prebuilt configuration;
-`ENUM` is therefore absent even when detection works. Only the comparison
-environment overrides the framework packages; the adapter configuration remains
-on its existing version selection.
-
-To compare the full adapter against a working `usb-probe-3310`, upload
-`esp32s3-3310`. This uses the same Arduino/IDF packages and pins the two direct
-Git dependencies to the revisions installed when the comparison was prepared.
-Keep wiring and USB power unchanged, and record the USB startup messages.
 
 Currently my main problem is the USB Host implementation on the ESP32:
  - It seems to have problems with USB hubs
@@ -155,7 +172,7 @@ Currently my main problem is the USB Host implementation on the ESP32:
 ### Mouse response curve
 
 The Mouse Settings web panel includes a five-point graph. Drag points vertically
-or edit the numeric gains (0.25�3.0). The speed knots are 0, 100, 300, 1000 and
+or edit the numeric gains (0.25–3.0). The speed knots are 0, 100, 300, 1000 and
 3000 USB counts/second, shown with compressed spacing. Gain is linearly
 interpolated between knots and multiplied by the existing Speed % setting.
 The last gain applies above 3000 counts/second.
@@ -174,6 +191,3 @@ the same gain, fractional counts are retained, and large vectors are limited
 proportionally. Wheel movement does not enter the curve. Counts/second depend
 on the physical mouse DPI, so tune for the connected mouse. This cannot remove
 acceleration in the downstream RISC OS driver or transport stalls.
-
-Compile-time curve interpolation checks:
-`xtensa-esp32s3-elf-g++ -std=c++17 -fsyntax-only test/mouse_curve.cpp`
