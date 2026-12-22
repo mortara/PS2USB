@@ -2,7 +2,39 @@
 #include "ps2devices.h"
 #include "pmCommonLib.hpp"
 
-static MouseCurveMotion curveMotion;
+using DeviceInputState = MyEspUsbHostClass::DeviceInputState;
+
+static DeviceInputState deviceStates[ESP_USB_HOST_MAX_DEVICES];
+static const uint32_t MOUSE_SETTLE_MS = 3000;
+
+static DeviceInputState *findDevice(uint8_t address) {
+    if (address == 0) return nullptr;
+    for (auto &dev : deviceStates) {
+        if (dev.address == address) return &dev;
+    }
+    return nullptr;
+}
+
+static DeviceInputState *findOrAddDevice(uint8_t address) {
+    if (address == 0) return nullptr;
+    if (auto *dev = findDevice(address)) return dev;
+    for (auto &dev : deviceStates) {
+        if (dev.address == 0) {
+            dev = {};
+            dev.address = address;
+            return &dev;
+        }
+    }
+    return nullptr;
+}
+
+static bool anyDeviceKnown() {
+    for (const auto &dev : deviceStates) {
+        if (dev.address != 0) return true;
+    }
+    return false;
+}
+
 static const uint16_t DEFAULT_MOUSE_SPEED_PERCENT = 75;
 static const uint16_t MIN_MOUSE_SPEED_PERCENT = 25;
 static const uint16_t MAX_MOUSE_SPEED_PERCENT = 200;
@@ -251,15 +283,18 @@ static void handleDecodedMouseButtons(uint8_t previousButtons, uint8_t buttons) 
     }
 }
 
-static void handleDecodedMouseMove(int16_t x, int16_t y, int8_t wheel) {
+static void handleDecodedMouseMove(DeviceInputState &dev, int16_t x, int16_t y, int8_t wheel) {
     if (x == 0 && y == 0 && wheel == 0) return;
-    if (millis() < MyEspUsbHost.ignoreMouseMoveUntil) return;
+    if (dev.settling) {
+        if (withinMillis(millis(), dev.connectedAt, MOUSE_SETTLE_MS)) return;
+        dev.settling = false;
+    }
 
     const auto curve = MyEspUsbHost.GetMouseCurve();
     int32_t scaledX = 0, scaledY = 0;
     if (x != 0 || y != 0) {
-        curveMotion.transform(x, y, micros(), MyEspUsbHost.GetMouseSpeedPercent() / 100.0f,
-                              curve, scaledX, scaledY);
+        dev.curveMotion.transform(x, y, micros(), MyEspUsbHost.GetMouseSpeedPercent() / 100.0f,
+                                  curve, scaledX, scaledY);
     }
 
     // Sanity limit only (whole vector, so diagonals keep their direction).
@@ -294,7 +329,8 @@ static void handleDecodedMouseMove(int16_t x, int16_t y, int8_t wheel) {
 
 // Single place where a decoded mouse report turns into PS/2 output, whichever
 // callback it came from, so both share one button state.
-static void forwardMouseReport(const uint8_t *rawData,
+static void forwardMouseReport(DeviceInputState &dev,
+                               const uint8_t *rawData,
                                size_t rawLength,
                                int16_t libX,
                                int16_t libY,
@@ -306,16 +342,76 @@ static void forwardMouseReport(const uint8_t *rawData,
                                uint8_t buttons) {
     // Mask to the 3 buttons PS/2 actually models before change detection.
     // Extra buttons (bits 3+) from high-button mice must not create spurious
-    // press/release events or corrupt prevButtons state.
+    // press/release events or corrupt the button state.
     buttons &= 0x07;
 
     storeMouseRawReport(rawData, rawLength, rawData, rawLength, libX, libY, libWheel, libButtons, buttons);
 
-    uint8_t previousButtons = MyEspUsbHost.prevButtons;
-    MyEspUsbHost.prevButtons = buttons;
+    uint8_t previousButtons = dev.buttons;
+    dev.buttons = buttons;
 
-    handleDecodedMouseMove(x, y, wheel);
+    handleDecodedMouseMove(dev, x, y, wheel);
     handleDecodedMouseButtons(previousButtons, buttons);
+}
+
+static void forwardModifiers(DeviceInputState &dev, uint8_t modifiers) {
+    using esp32_ps2dev::scancodes::Key;
+    static const Key MODIFIER_KEYS[8] = {
+        Key::K_LCTRL, Key::K_LSHIFT, Key::K_LALT, Key::K_LSUPER,
+        Key::K_RCTRL, Key::K_RSHIFT, Key::K_RALT, Key::K_RSUPER,
+    };
+    const uint8_t changed = modifiers ^ dev.modifiers;
+    for (uint8_t bit = 0; bit < 8; bit++) {
+        if (!(changed & (1u << bit))) continue;
+        if (modifiers & (1u << bit)) PS2Devices.KeyDown(MODIFIER_KEYS[bit]);
+        else                         PS2Devices.KeyUp(MODIFIER_KEYS[bit]);
+    }
+    dev.modifiers = modifiers;
+}
+
+static bool containsKey(const uint8_t *keys, uint8_t key) {
+    for (uint8_t i = 0; i < 6; i++) {
+        if (keys[i] == key) return true;
+    }
+    return false;
+}
+
+// Diff a boot-protocol 6-key array against the previous one of this device.
+//
+// Keys are deliberately not logged: pmLogging.LogLn() synchronously writes to a
+// LittleFS log file on every call regardless of its towebserial/toserial flags,
+// and flash writes are slow and highly variable — up to several hundred ms,
+// confirmed on hardware. Per-keystroke logging was the actual cause of severe,
+// erratic typing lag. MyEspUsbHost.lastKey gives lightweight visibility instead.
+static void forwardKeys(DeviceInputState &dev, const uint8_t *keys) {
+    // Slots below 4 are empty or error codes; slots >=0xE0 are a modifier's own
+    // keycode echoed into the array (handled via the bitmask), not a regular key.
+    auto isRegularKey = [](uint8_t key) { return key >= 4 && key < 0xE0; };
+
+    for (uint8_t oldKey : dev.keys) {
+        if (isRegularKey(oldKey) && !containsKey(keys, oldKey)) {
+            PS2Devices.KeyUp(USBKeyCodeToPS2ScanCode(oldKey));
+        }
+    }
+    for (uint8_t i = 0; i < 6; i++) {
+        const uint8_t newKey = keys[i];
+        if (!isRegularKey(newKey) || containsKey(dev.keys, newKey)) continue;
+        PS2Devices.KeyDown(USBKeyCodeToPS2ScanCode(newKey));
+        MyEspUsbHost.lastKey.time = millis();
+        MyEspUsbHost.lastKey.keycode = newKey;
+        MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
+    }
+    memcpy(dev.keys, keys, sizeof(dev.keys));
+}
+
+// Tell the PS/2 host that everything this device still holds is released.
+// Without this, a key or button held while unplugging stays down on the PC.
+static void releaseHeldInputs(DeviceInputState &dev) {
+    static const uint8_t NO_KEYS[6] = {};
+    forwardKeys(dev, NO_KEYS);
+    forwardModifiers(dev, 0);
+    handleDecodedMouseButtons(dev.buttons, 0);
+    dev.buttons = 0;
 }
 
 // Walk a raw HID report descriptor and extract the mouse report layout.
@@ -584,31 +680,48 @@ void MyEspUsbHostClass::init()
         // watchdog armed so it can still recover if nothing shows up behind it.
         if (info.isHub) return;
 
+        MyEspUsbHost.cachedAddress = info.address;
         MyEspUsbHost.cachedVid = info.vid;
         MyEspUsbHost.cachedPid = info.pid;
-        MyEspUsbHost.ignoreMouseMoveUntil = millis() + 3000;
         strncpy(MyEspUsbHost.cachedManufacturer, info.manufacturer, sizeof(MyEspUsbHost.cachedManufacturer) - 1);
         MyEspUsbHost.cachedManufacturer[sizeof(MyEspUsbHost.cachedManufacturer) - 1] = '\0';
         strncpy(MyEspUsbHost.cachedProduct, info.product, sizeof(MyEspUsbHost.cachedProduct) - 1);
         MyEspUsbHost.cachedProduct[sizeof(MyEspUsbHost.cachedProduct) - 1] = '\0';
 
-        // A newly connected device (e.g. after a mouse swap) starts with no
-        // buttons pressed and no modifiers held — clear the change-detection
-        // state left over from whatever was plugged in before, so a stale
-        // "button already down" doesn't suppress its first real press.
-        MyEspUsbHost.lastRawModifiers = 0;
-        MyEspUsbHost.libDeliversMouse = false;
-        MyEspUsbHost.prevButtons = 0;
-        memset((void*)MyEspUsbHost.lastKeyboardKeys, 0, sizeof(MyEspUsbHost.lastKeyboardKeys));
-        curveMotion = {};
+        auto *dev = findOrAddDevice(info.address);
+        if (!dev) return;
+        // The address may be reused without a disconnect having been seen.
+        releaseHeldInputs(*dev);
+        dev->libDeliversMouse = false;
+        dev->curveMotion = {};
+        dev->settling = true;
+        dev->connectedAt = millis();
     });
 
     usb.onDeviceDisconnected([](const EspUsbHostDeviceInfo& info) {
+        // Release first: logging writes to flash and may take a while.
+        if (auto *dev = findDevice(info.address)) {
+            releaseHeldInputs(*dev);
+            *dev = {};
+        }
         pmLogging.LogLn("[USB] Disconnected");
-        MyEspUsbHost.cachedVid = 0;
-        MyEspUsbHost.cachedPid = 0;
-        MyEspUsbHost.cachedManufacturer[0] = '\0';
-        MyEspUsbHost.cachedProduct[0] = '\0';
+
+        if (MyEspUsbHost.cachedAddress == info.address) {
+            MyEspUsbHost.cachedAddress = 0;
+            MyEspUsbHost.cachedVid = 0;
+            MyEspUsbHost.cachedPid = 0;
+            MyEspUsbHost.cachedManufacturer[0] = '\0';
+            MyEspUsbHost.cachedProduct[0] = '\0';
+        }
+        if (MyEspUsbHost.hidDesc.address == info.address) {
+            MyEspUsbHost.hidDesc.valid = false;
+            MyEspUsbHost.hidDesc.isMouse = false;
+            MyEspUsbHost.hidDesc.address = 0;
+            MyEspUsbHost.hidDesc.length = 0;
+        }
+
+        // Activity counters cover all devices; clear them with the last one.
+        if (anyDeviceKnown()) return;
         MyEspUsbHost.lastKey.time = 0;
         MyEspUsbHost.lastKey.keycode = 0;
         MyEspUsbHost.lastKey.totalPresses = 0;
@@ -634,15 +747,6 @@ void MyEspUsbHostClass::init()
         MyEspUsbHost.lastMouseButton.lastClickButton = 0xFF;
         MyEspUsbHost.lastMouseButton.lastDoubleClickButton = 0xFF;
         MyEspUsbHost.lastMouseButton.doubleClickDescription[0] = '\0';
-        MyEspUsbHost.hidDesc.valid = false;
-        MyEspUsbHost.hidDesc.length = 0;
-        MyEspUsbHost.mouseLayout = {};
-        MyEspUsbHost.ignoreMouseMoveUntil = 0;
-        MyEspUsbHost.lastRawModifiers = 0;
-        MyEspUsbHost.libDeliversMouse = false;
-        MyEspUsbHost.prevButtons = 0;
-        memset((void*)MyEspUsbHost.lastKeyboardKeys, 0, sizeof(MyEspUsbHost.lastKeyboardKeys));
-        curveMotion = {};
     });
 
     usb.onHIDReportDescriptor([](const EspUsbHostHIDReportDescriptor& desc) {
@@ -655,7 +759,9 @@ void MyEspUsbHostClass::init()
         const bool ok = parseHIDMouseLayout(desc.data, len, parsed);
 
         auto &d = MyEspUsbHost.hidDesc;
-        if (ok || !MyEspUsbHost.mouseLayout.valid) {
+        if (ok || !d.isMouse) {
+            d.address = desc.address;
+            d.isMouse = ok;
             d.interfaceNumber = desc.interfaceNumber;
             d.length = (len <= sizeof(d.data)) ? len : (uint16_t)sizeof(d.data);
             memcpy(d.data, desc.data, d.length);
@@ -664,8 +770,8 @@ void MyEspUsbHostClass::init()
 
         if (ok) {
             parsed.interfaceNumber = desc.interfaceNumber;
-            MyEspUsbHost.mouseLayout = parsed;
-            const auto &ml = MyEspUsbHost.mouseLayout;
+            if (auto *dev = findOrAddDevice(desc.address)) dev->mouseLayout = parsed;
+            const auto &ml = parsed;
             pmLogging.LogLn("[USB] Mouse layout: iface=" + String(ml.interfaceNumber) +
                             " reportId=" + String(ml.reportId) +
                             " buttons=" + String(ml.buttonCount) + "@bit" + String(ml.buttonBitOffset) +
@@ -680,10 +786,14 @@ void MyEspUsbHostClass::init()
 
     usb.onHIDInput([](const EspUsbHostHIDInput& input) {
         // Capture the interface subclass/protocol alongside the descriptor
-        if (MyEspUsbHost.hidDesc.interfaceNumber == input.interfaceNumber) {
+        if (MyEspUsbHost.hidDesc.address == input.address &&
+            MyEspUsbHost.hidDesc.interfaceNumber == input.interfaceNumber) {
             MyEspUsbHost.hidDesc.subClass = input.subclass;
             MyEspUsbHost.hidDesc.protocol = input.protocol;
         }
+
+        auto *dev = findDevice(input.address);
+        if (!dev) return;
 
         // Boot-protocol keyboard reports: byte 0 is the modifier bitmask,
         // bytes 2-7 are up to 6 regular keycodes (composite devices that
@@ -706,7 +816,7 @@ void MyEspUsbHostClass::init()
         //     while holding Shift never registered at all.
         // A report that the descriptor identifies as the mouse report is never
         // a keyboard report, whatever its first byte looks like.
-        const auto &mouseLayout = MyEspUsbHost.mouseLayout;
+        const auto &mouseLayout = dev->mouseLayout;
         const bool isMouseReport = mouseLayout.valid && input.data && input.length > 0 &&
                                    input.interfaceNumber == mouseLayout.interfaceNumber &&
                                    (mouseLayout.reportId == 0 || input.data[0] == mouseLayout.reportId);
@@ -719,70 +829,13 @@ void MyEspUsbHostClass::init()
             uint8_t mod = isReportIdKeyboard ? input.data[1] : input.data[0];
             const uint8_t *keys = isReportIdKeyboard ? (input.data + 3) : (input.data + 2);
 
-            if (mod != MyEspUsbHost.lastRawModifiers) {
-                uint8_t changed = mod ^ MyEspUsbHost.lastRawModifiers;
-                auto chk = [&](uint8_t bit, esp32_ps2dev::scancodes::Key key) {
-                    if (!(changed & bit)) return;
-                    if (mod & bit) PS2Devices.KeyDown(key);
-                    else           PS2Devices.KeyUp(key);
-                };
-                chk(0x01, esp32_ps2dev::scancodes::Key::K_LCTRL);
-                chk(0x02, esp32_ps2dev::scancodes::Key::K_LSHIFT);
-                chk(0x04, esp32_ps2dev::scancodes::Key::K_LALT);
-                chk(0x08, esp32_ps2dev::scancodes::Key::K_LSUPER);
-                chk(0x10, esp32_ps2dev::scancodes::Key::K_RCTRL);
-                chk(0x20, esp32_ps2dev::scancodes::Key::K_RSHIFT);
-                chk(0x40, esp32_ps2dev::scancodes::Key::K_RALT);
-                chk(0x80, esp32_ps2dev::scancodes::Key::K_RSUPER);
-                MyEspUsbHost.lastRawModifiers = mod;
-            }
+            forwardModifiers(*dev, mod);
 
             // Keycodes 1-3 are error codes, not keys. A keyboard fills all six
             // slots with 1 (ErrorRollOver) while too many keys are held: keep
             // the previous key state until it sends a real report again.
             const bool keyError = keys[0] >= 1 && keys[0] <= 3;
-            if (!keyError) {
-            // Released: keys we had last report that aren't in this one.
-            // Skip >=0xE0 slots — those are a modifier's own keycode echoed
-            // into the array (handled above via the bitmask instead), not a
-            // regular key.
-            for (uint8_t oldKey : MyEspUsbHost.lastKeyboardKeys) {
-                if (oldKey < 4 || oldKey >= 0xE0) continue;
-                bool stillDown = false;
-                for (uint8_t i = 0; i < 6; i++) {
-                    if (keys[i] == oldKey) { stillDown = true; break; }
-                }
-                if (!stillDown) {
-                    // Not logged: pmLogging.LogLn() synchronously writes to a
-                    // LittleFS log file on every call regardless of its
-                    // towebserial/toserial flags (see pmCommonLib's
-                    // pmLoggingClass::Log()), and flash writes are slow and
-                    // highly variable — up to several hundred ms, confirmed
-                    // on hardware. Logging every keystroke here was the
-                    // actual cause of the severe, erratic typing lag this
-                    // session spent a long time chasing as a USB/PS2 protocol
-                    // or scheduling problem. Use MyEspUsbHost.lastKey for
-                    // lightweight visibility instead of logging per key.
-                    PS2Devices.KeyUp(USBKeyCodeToPS2ScanCode(oldKey));
-                }
-            }
-            // Pressed: keys in this report that weren't there last time.
-            for (uint8_t i = 0; i < 6; i++) {
-                uint8_t newKey = keys[i];
-                if (newKey < 4 || newKey >= 0xE0) continue;
-                bool wasDown = false;
-                for (uint8_t oldKey : MyEspUsbHost.lastKeyboardKeys) {
-                    if (oldKey == newKey) { wasDown = true; break; }
-                }
-                if (!wasDown) {
-                    PS2Devices.KeyDown(USBKeyCodeToPS2ScanCode(newKey));
-                    MyEspUsbHost.lastKey.time = millis();
-                    MyEspUsbHost.lastKey.keycode = newKey;
-                    MyEspUsbHost.lastKey.totalPresses = MyEspUsbHost.lastKey.totalPresses + 1;
-                }
-            }
-            memcpy((void*)MyEspUsbHost.lastKeyboardKeys, keys, 6);
-            }
+            if (!keyError) forwardKeys(*dev, keys);
         }
 
         // Mouse reports normally arrive through onMouse() below. EspUsbHost
@@ -791,13 +844,13 @@ void MyEspUsbHostClass::init()
         // own layout. (The earlier first-byte heuristic used here also caught
         // keyboard reports with a modifier held and non-report-ID mouse
         // reports with a button held, and moved the pointer from their bytes.)
-        if (isMouseReport && !MyEspUsbHost.libDeliversMouse) {
+        if (isMouseReport && !dev->libDeliversMouse) {
             int16_t x = 0, y = 0;
             int8_t wheel = 0;
             uint8_t buttons = 0;
             if (decodeMouseReport(mouseLayout, (const uint8_t *)input.data, (uint16_t)input.length,
                                   x, y, wheel, buttons)) {
-                forwardMouseReport((const uint8_t *)input.data, input.length,
+                forwardMouseReport(*dev, (const uint8_t *)input.data, input.length,
                                    x, y, wheel, buttons, x, y, wheel, buttons);
             }
         }
@@ -809,6 +862,9 @@ void MyEspUsbHostClass::init()
     // that should still deliver a regular key).
 
     usb.onMouse([](const EspUsbHostMouseEvent& evt) {
+        auto *dev = findDevice(evt.address);
+        if (!dev) return;
+
         // Start from the values EspUsbHost decoded, then prefer our own layout
         // (parsed from the HID report descriptor) for the fields it found.
         int16_t x     = evt.x;
@@ -816,11 +872,11 @@ void MyEspUsbHostClass::init()
         int8_t  wheel = (int8_t)constrain(evt.wheel, -128, 127);
         uint8_t buttons = evt.buttons;
 
-        const auto &layout = MyEspUsbHost.mouseLayout;
+        const auto &layout = dev->mouseLayout;
         if (layout.valid && evt.interfaceNumber == layout.interfaceNumber) {
             // From now on onHIDInput() leaves this mouse to us, so that no
             // report is forwarded twice.
-            MyEspUsbHost.libDeliversMouse = true;
+            dev->libDeliversMouse = true;
 
             int16_t lx = 0, ly = 0;
             int8_t lwheel = 0;
@@ -836,7 +892,7 @@ void MyEspUsbHostClass::init()
             }
         }
 
-        forwardMouseReport((const uint8_t *)evt.rawData, evt.rawLength,
+        forwardMouseReport(*dev, (const uint8_t *)evt.rawData, evt.rawLength,
                            evt.x, evt.y, (int8_t)constrain(evt.wheel, -128, 127), evt.buttons,
                            x, y, wheel, buttons);
     });

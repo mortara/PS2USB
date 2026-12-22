@@ -1,5 +1,6 @@
 #include "main.h"
 #include "webserver.hpp"
+#include "access_control.hpp"
 
 QueueHandle_t ps2CmdQueue;
 volatile uint32_t ps2QueueDroppedCount = 0;
@@ -8,10 +9,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
     
     String msg;
     String topic_str = String(topic);
-    for (byte i = 0; i < length; i++) {
-        char tmp = char(payload[i]);
-        msg += tmp;
-    }
+    msg.concat((const char *)payload, length);
 
     if(msg == "PRESS")
     {
@@ -57,7 +55,9 @@ void mqtt_callback(char* topic, byte* payload, unsigned int length) {
         ps2Enqueue(cmd);
     }
 
-    pmLogging.LogLn(topic_str + ":" + msg);
+    // Not the payload: text sent to the keyboard may be a password, and the log
+    // is stored in flash.
+    pmLogging.LogLn("[MQTT] " + topic_str + " (" + String(length) + " bytes)");
 }
 
 void setup() {
@@ -86,6 +86,7 @@ void setup() {
         pmCommonLib.Setup(false,false,true,false);
         Serial.println("Entering OTA only mode!");
         pmCommonLib.OTAHandler.OTAOnly = true;
+        setupAccessControl();
         pmCommonLib.Start();
         return;
     }
@@ -131,6 +132,8 @@ void setup() {
 void Task1code( void * parameter) {
 
     pmCommonLib.Setup();
+    setupAccessControl();
+    pmCommonLib.MQTTConnector.ConfigureCallback(mqtt_callback);
     pmCommonLib.MQTTConnector.ConfigureDevice("PS2Adapter", "MK1", "Patrick Mortara");
     MyEspUsbHost.LoadMouseSettings();
     PS2Cmd mouseTimingCmd;
@@ -268,7 +271,13 @@ void secondary_loop()
         return;
     }
 
-    if(WiFi.isConnected() && pmCommonLib.MQTTConnector.isActive() && !mqtt_setup)
+    // The broker forgets our subscriptions when the connection is lost, so set
+    // the buttons up again after every reconnect.
+    if(!pmCommonLib.MQTTConnector.isActive())
+    {
+        mqtt_setup = false;
+    }
+    else if(!mqtt_setup)
     {
         pmCommonLib.MQTTConnector.SetupButton("REBOOT", "Adapter","","");
         pmCommonLib.MQTTConnector.SetupButton("LEFT", "Mouse","","");

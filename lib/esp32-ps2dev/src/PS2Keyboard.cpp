@@ -8,6 +8,16 @@ static const uint64_t HOST_ARGUMENT_TIMEOUT_MILLIS = 25;
 
 PS2Keyboard::PS2Keyboard(int clk, int data) : PS2dev(clk, data) {}
 void PS2Keyboard::begin(bool restore_internal_state) {
+  // Before PS2dev::begin(): its tasks may already handle a host command.
+  _mutex_repeat = xSemaphoreCreateMutex();
+  esp_timer_create_args_t timer_args = {};
+  timer_args.callback = _repeat_timer_callback;
+  timer_args.arg = this;
+  timer_args.name = "ps2repeat";
+  if (esp_timer_create(&timer_args, &_repeat_timer) != ESP_OK) {
+    _repeat_timer = nullptr;  // keys still work, they just don't repeat
+    PS2DEV_LOGE("PS2Keyboard::begin: esp_timer_create failed");
+  }
   PS2dev::begin();
 
   auto ret = nvs_flash_init();
@@ -42,6 +52,8 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
   switch ((Command)host_cmd) {
     case Command::RESET:  // reset
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Reset command received");
+      _stop_repeat();
+      _typematic = DEFAULT_TYPEMATIC;
       // the while loop lets us wait for the host to be ready
       ack();       // ack() provides delay, some systems need it
       delay(200);  // emulate keyboard reset delay
@@ -57,11 +69,14 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
       break;
     case Command::SET_DEFAULTS:  // set defaults
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set defaults command received");
+      _stop_repeat();
+      _typematic = DEFAULT_TYPEMATIC;
       // enter stream mode
       ack();
       break;
     case Command::DISABLE_DATA_REPORTING:  // disable data reporting
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Disable data reporting command received");
+      _stop_repeat();
       _data_reporting_enabled = false;
       ack();
       break;
@@ -73,7 +88,10 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
     case Command::SET_TYPEMATIC_RATE:  // set typematic rate
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Set typematic rate command received");
       ack();
-      if (!read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS)) ack();  // do nothing with the rate
+      if (!read(&val, HOST_ARGUMENT_TIMEOUT_MILLIS)) {
+        ack();
+        _typematic = val;
+      }
       break;
     case Command::GET_DEVICE_ID:  // get device id
       PS2DEV_LOGD("PS2Keyboard::reply_to_host: Get device id command received");
@@ -114,10 +132,7 @@ int PS2Keyboard::reply_to_host(uint8_t host_cmd) {
   return 0;
 }
 
-void PS2Keyboard::keydown(scancodes::Key key) {
-  // An out-of-range key would index past the scan code tables.
-  if ((unsigned)key >= (unsigned)scancodes::K_KEY_COUNT) return;
-  if (!_data_reporting_enabled) return;
+void PS2Keyboard::_send_make_code(scancodes::Key key) {
   PS2Packet packet;
   packet.len = scancodes::MAKE_CODES_LEN[key];
   for (uint8_t i = 0; i < packet.len; i++) {
@@ -126,15 +141,67 @@ void PS2Keyboard::keydown(scancodes::Key key) {
   send_packet_to_queue(packet);
 }
 
-void PS2Keyboard::keyup(scancodes::Key key) {
+void PS2Keyboard::keydown(scancodes::Key key) {
+  // An out-of-range key would index past the scan code tables.
   if ((unsigned)key >= (unsigned)scancodes::K_KEY_COUNT) return;
   if (!_data_reporting_enabled) return;
-  PS2Packet packet;
-  packet.len = scancodes::BREAK_CODES_LEN[key];
-  for (uint8_t i = 0; i < packet.len; i++) {
-    packet.data[i] = scancodes::BREAK_CODES[key][i];
+
+  xSemaphoreTake(_mutex_repeat, portMAX_DELAY);
+  _send_make_code(key);
+  if (_repeat_timer) {
+    esp_timer_stop(_repeat_timer);  // fails harmlessly if it is not running
+    // Pause has no break code and does not repeat on a real keyboard either.
+    _repeat_key = key == scancodes::K_PAUSE ? scancodes::K_KEY_COUNT : key;
+    if (_repeat_key != scancodes::K_KEY_COUNT) {
+      const uint32_t delay_us = typematic_delay_us(_typematic);
+      _repeat_due_us = esp_timer_get_time() + delay_us;
+      esp_timer_start_once(_repeat_timer, delay_us);
+    }
   }
-  send_packet_to_queue(packet);
+  xSemaphoreGive(_mutex_repeat);
+}
+
+void PS2Keyboard::keyup(scancodes::Key key) {
+  if ((unsigned)key >= (unsigned)scancodes::K_KEY_COUNT) return;
+
+  xSemaphoreTake(_mutex_repeat, portMAX_DELAY);
+  // Stop repeating even if the break code itself may not be sent right now.
+  if (key == _repeat_key) {
+    _repeat_key = scancodes::K_KEY_COUNT;
+    if (_repeat_timer) esp_timer_stop(_repeat_timer);
+  }
+  if (_data_reporting_enabled) {
+    PS2Packet packet;
+    packet.len = scancodes::BREAK_CODES_LEN[key];
+    for (uint8_t i = 0; i < packet.len; i++) {
+      packet.data[i] = scancodes::BREAK_CODES[key][i];
+    }
+    send_packet_to_queue(packet);
+  }
+  xSemaphoreGive(_mutex_repeat);
+}
+
+void PS2Keyboard::_stop_repeat() {
+  xSemaphoreTake(_mutex_repeat, portMAX_DELAY);
+  _repeat_key = scancodes::K_KEY_COUNT;
+  if (_repeat_timer) esp_timer_stop(_repeat_timer);
+  xSemaphoreGive(_mutex_repeat);
+}
+
+void PS2Keyboard::_repeat_timer_callback(void* arg) { static_cast<PS2Keyboard*>(arg)->_repeat_held_key(); }
+
+void PS2Keyboard::_repeat_held_key() {
+  xSemaphoreTake(_mutex_repeat, portMAX_DELAY);
+  // While this callback waited for the mutex the key may have been released,
+  // or another key pressed, which has then armed the timer for itself.
+  if (_repeat_key != scancodes::K_KEY_COUNT && esp_timer_get_time() >= _repeat_due_us) {
+    // Skip a repeat instead of piling them up while the host is not reading.
+    if (_data_reporting_enabled && uxQueueMessagesWaiting(_queue_packet) == 0) _send_make_code(_repeat_key);
+    const uint32_t period_us = typematic_period_us(_typematic);
+    _repeat_due_us = esp_timer_get_time() + period_us;
+    esp_timer_start_once(_repeat_timer, period_us);
+  }
+  xSemaphoreGive(_mutex_repeat);
 }
 
 void PS2Keyboard::type(scancodes::Key key) {

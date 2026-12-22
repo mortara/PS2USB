@@ -1,12 +1,14 @@
 #ifndef BBF49036_AEBA_4E9F_A8ED_F5017C12A915
 #define BBF49036_AEBA_4E9F_A8ED_F5017C12A915
 
+#include <esp_timer.h>
 #include <nvs_flash.h>
 
 #include <vector>
 
 #include "PS2Dev.hpp"
 #include "ScanCodeSet2.h"
+#include "Typematic.hpp"
 
 namespace esp32_ps2dev {
 
@@ -44,6 +46,20 @@ class PS2Keyboard : public PS2dev {
   void _save_internal_state_to_nvs();
   void _load_internal_state_from_nvs();
   nvs_handle _nvs_handle;
+
+  // Typematic repeat: like a real PS/2 keyboard, the most recently pressed key
+  // is sent again and again until it is released or another key is pressed.
+  static void _repeat_timer_callback(void* arg);
+  void _send_make_code(scancodes::Key key);
+  void _repeat_held_key();
+  void _stop_repeat();
+  // Guards the repeat state and keeps make/break codes in order, so that a
+  // repeat can never be queued behind the break code of its own key.
+  SemaphoreHandle_t _mutex_repeat = nullptr;
+  esp_timer_handle_t _repeat_timer = nullptr;
+  scancodes::Key _repeat_key = scancodes::K_KEY_COUNT;  // K_KEY_COUNT = none
+  int64_t _repeat_due_us = 0;
+  volatile uint8_t _typematic = DEFAULT_TYPEMATIC;
   bool _data_reporting_enabled = true;
   bool _led_scroll_lock = false;
   bool _led_num_lock = false;

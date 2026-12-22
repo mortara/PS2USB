@@ -5,6 +5,7 @@
 
 #include "EspUsbHost.h"
 #include "mousecurve.h"
+#include "elapsed.h"
 #include <PS2Keyboard.hpp>
 
 esp32_ps2dev::scancodes::Key USBKeyCodeToPS2ScanCode(uint8_t keycode);
@@ -20,26 +21,11 @@ private:
 public:
 
     // Cached device info — populated in onDeviceConnected callback
+    uint8_t cachedAddress = 0;
     uint16_t cachedVid = 0;
     uint16_t cachedPid = 0;
     char cachedManufacturer[64] = {};
     char cachedProduct[64] = {};
-
-    // Button/modifier change-detection state, tracked across HID reports.
-    // Reset on device connect/disconnect so a device swap can't leave stale
-    // state that suppresses a genuine first press or fires a spurious release.
-    uint8_t lastRawModifiers = 0;
-    uint8_t prevButtons = 0;
-
-    // Last seen boot-protocol 6-key array, diffed directly from the raw HID
-    // report in onHIDInput(). EspUsbHost's own onKeyboard() silently drops the
-    // *entire* report (regular keys included) whenever any byte in the 6-key
-    // array is >=0xE0 — which happens on keyboards that echo a held
-    // modifier's own keycode into that array alongside a real key (confirmed
-    // on hardware: keys typed while holding Shift never reached onKeyboard).
-    // We do our own diffing here instead so a rejected report can't eat
-    // unrelated keys. See usbhost.cpp onHIDInput().
-    uint8_t lastKeyboardKeys[6] = {};
 
     struct KeyActivity {
         volatile unsigned long time = 0;
@@ -95,6 +81,8 @@ public:
 
     // HID report descriptor captured once on device connect
     struct HidDescInfo {
+        uint8_t  address = 0;
+        bool     isMouse = false;
         uint8_t  interfaceNumber = 0;
         uint8_t  subClass = 0;     // filled from onHIDInput
         uint8_t  protocol = 0;     // filled from onHIDInput
@@ -103,10 +91,6 @@ public:
         bool     valid = false;
     } hidDesc;
 
-    volatile unsigned long ignoreMouseMoveUntil = 0;
-    // Set once EspUsbHost's onMouse() has delivered a report for the mouse
-    // interface; until then onHIDInput() decodes mouse reports itself.
-    volatile bool libDeliversMouse = false;
     volatile uint16_t mouseSpeedPercent = 75;
     volatile uint16_t mouseClockHalfMicros = 50;
     volatile uint16_t mouseByteIntervalMicros = 500;
@@ -134,7 +118,38 @@ public:
         bool     wheelPresent = false;
         uint16_t wheelBitOffset = 0;
         uint8_t  wheelBitSize = 8;
-    } mouseLayout;
+    };
+
+    // Input state of one connected USB device. Interface numbers are only
+    // unique within a device (behind a hub, keyboard and mouse usually both use
+    // interface 0), so everything here is looked up by device address.
+    // Only touched from EspUsbHost's client task, which runs all callbacks.
+    struct DeviceInputState {
+        uint8_t address = 0;         // 0 = free slot
+
+        // Change-detection state, tracked across HID reports.
+        uint8_t modifiers = 0;
+        uint8_t buttons = 0;
+        // Last seen boot-protocol 6-key array, diffed directly from the raw HID
+        // report in onHIDInput(). EspUsbHost's own onKeyboard() silently drops
+        // the *entire* report (regular keys included) whenever any byte in the
+        // 6-key array is >=0xE0 — which happens on keyboards that echo a held
+        // modifier's own keycode into that array alongside a real key
+        // (confirmed on hardware: keys typed while holding Shift never reached
+        // onKeyboard). We do our own diffing instead so a rejected report can't
+        // eat unrelated keys.
+        uint8_t keys[6] = {};
+
+        // Movement is ignored for a moment after connecting.
+        bool settling = false;
+        uint32_t connectedAt = 0;
+
+        // Set once EspUsbHost's onMouse() has delivered a report for the mouse
+        // interface; until then onHIDInput() decodes mouse reports itself.
+        bool libDeliversMouse = false;
+        HidMouseLayout mouseLayout;
+        MouseCurveMotion curveMotion;
+    };
 
     void init();
     void DisplayInfo();

@@ -63,6 +63,16 @@ ESP32 PIN    |   Option
 
 The Pins are set to HIGH with internal pullups and the dip switch connects them to GND when set to ON
 
+### Access protection
+
+The web interface can type on the connected PC, so set a password: copy
+`src/secrets.example.h` to `src/secrets.h` (ignored by git), fill in the values
+and rebuild. It then covers all pages including `/config` and WebSerial. For OTA
+uploads add `upload_flags = --auth=<password>` to `[env:esp32s3-ota]` once a
+firmware with an OTA password is running. The connection is plain HTTP, so only
+use it in a network you trust. Requests from foreign web pages are always
+rejected, with or without a password.
+
 ## Mouse detection
 
 When a USB mouse connects, the adapter reads its **HID report descriptor** — the machine-readable table the device provides that describes the exact binary layout of its input reports. The descriptor is parsed once at connect time to extract:
