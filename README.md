@@ -10,7 +10,7 @@ This project makes use of the following libs:
  - https://github.com/hrko/esp32-ps2dev (heavily modified copy in `lib/esp32-ps2dev`)
  - https://github.com/tanakamasayuki/EspUsbHost
  - https://github.com/mortara/pmCommonLib (WiFi, OTA, web server, MQTT, logging), which uses
-   ESPAsyncWebServer, AsyncTCP, MycilaWebSerial, PubSubClient and ArduinoJson
+   ESPAsyncWebServer, AsyncTCP, MycilaWebSerial, PubSubClient3 and ArduinoJson
 
 ## Development
 
@@ -100,6 +100,9 @@ firmware with an OTA password is running. The connection is plain HTTP, so only
 use it in a network you trust. Requests from foreign web pages are always
 rejected, with or without a password.
 
+A password can also be set on the device, at `/config/security.html`. It then
+replaces the ones from `src/secrets.h` for the web interface and OTA.
+
 ### Typing text
 
 Text sent from the web interface or MQTT is typed as key presses, so the adapter
@@ -112,6 +115,12 @@ that layout are skipped, and their number is logged.
 The web page itself is static and polls `GET /api/status`, which returns the
 connected USB device, settings, last activity and PS/2 timing statistics.
 `?descriptor=1` adds the HID descriptor bytes, `?raw=1` the last raw mouse reports.
+
+### Debug page
+
+`/config/debug.html` (tab "Debug" of the configuration) shows every GPIO pin live:
+name, use, direction and level, including the PS/2 lines and the DIP switches. It
+only looks and never switches a pin. The debug mode of pmCommonLib is not offered.
 
 ## Mouse detection
 

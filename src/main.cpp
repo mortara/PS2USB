@@ -27,7 +27,29 @@ static const int SWITCH_SWAP_CABLES = 39;
 static const int SWITCH_NO_NETWORK = 40;
 static const int SWITCH_UNUSED = 41;
 
+// Fixed by the USB peripheral of the ESP32-S3.
+static const int USB_D_MINUS = 19;
+static const int USB_D_PLUS = 20;
+
 static bool isSwitchOn(int pin) { return digitalRead(pin) == LOW; }
+
+// Pin names for the debug page (/config/debug.html). Call before
+// pmCommonLib.Setup(). EnableDebugMode() is left out on purpose: the page only
+// looks. Its debug mode needs the PS/2 and USB setup to wait for
+// pmCommonLib.Setup(), but the PC looks for a keyboard right after power-on.
+static void nameDebugPins(bool cablesSwapped) {
+    auto &debug = pmCommonLib.Debug;
+    debug.NamePin(MOUSE_CLK, cablesSwapped ? "PS/2 keyboard CLK (swapped)" : "PS/2 mouse CLK", true);
+    debug.NamePin(MOUSE_DATA, cablesSwapped ? "PS/2 keyboard DATA (swapped)" : "PS/2 mouse DATA", true);
+    debug.NamePin(KEYBOARD_CLK, cablesSwapped ? "PS/2 mouse CLK (swapped)" : "PS/2 keyboard CLK", true);
+    debug.NamePin(KEYBOARD_DATA, cablesSwapped ? "PS/2 mouse DATA (swapped)" : "PS/2 keyboard DATA", true);
+    debug.NamePin(USB_D_MINUS, "USB D-", true);
+    debug.NamePin(USB_D_PLUS, "USB D+", true);
+    debug.NamePin(SWITCH_OTA_ONLY, "DIP: OTA only (low = on)", true);
+    debug.NamePin(SWITCH_SWAP_CABLES, "DIP: swap cables (low = on)", true);
+    debug.NamePin(SWITCH_NO_NETWORK, "DIP: no network (low = on)", true);
+    debug.NamePin(SWITCH_UNUSED, "DIP: unused (low = on)", true);
+}
 
 // Everything that uses the network: OTA, web server, WebSerial, MQTT.
 static void networkTask(void *) {
@@ -43,6 +65,7 @@ static void networkTask(void *) {
     for (;;) {
         delay(50);
         pmCommonLib.Loop();
+        pmCommonLib.Debug.Loop();
         updateMqttControl();
     }
 }
@@ -71,6 +94,8 @@ void setup() {
     const bool swapCables = isSwitchOn(SWITCH_SWAP_CABLES);
     const bool noNetwork = isSwitchOn(SWITCH_NO_NETWORK);
     Serial.printf("DIP switches: OTA only=%d, swap cables=%d, no network=%d\r\n", otaOnly, swapCables, noNetwork);
+
+    nameDebugPins(swapCables);
 
     if (otaOnly) {
         pmCommonLib.Setup(false, false, true, false);
@@ -122,6 +147,7 @@ static void handleDebugKeys() {
 void loop() {
     if (pmCommonLib.OTAHandler.OTAOnly) {
         pmCommonLib.Loop();
+        pmCommonLib.Debug.Loop();
         return;
     }
     handleDebugKeys();

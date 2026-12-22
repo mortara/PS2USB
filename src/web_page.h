@@ -40,7 +40,7 @@ a{color:var(--accent)}
 </style></head><body>
 <h1>ESP32 PS/2 Adapter &mdash; <span id="host"></span></h1>
 <div id="message" role="alert" hidden></div>
-<div class="topbar"><span>Uptime: <span id="uptime">&hellip;</span></span><a href="/config/">Config</a>
+<div class="topbar"><span>Uptime: <span id="uptime">&hellip;</span></span><a href="/config/">Config</a> <a href="/config/debug.html">Debug</a>
 <form method="POST" action="/reboot" data-native onsubmit="return confirm('Reboot device?')"><button class="reboot" type="submit">Reboot</button></form></div>
 
 <h2>USB Device</h2>
